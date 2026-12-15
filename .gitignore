@@ -1,0 +1,15 @@
+﻿# 运行产物
+Pickled/*
+!Pickled/.gitkeep
+logs/
+*.pth
+*.pt
+__pycache__/
+*.pyc
+
+# 大文件 / 论文资源（已移到 docs/）
+*.png
+!docs/*.png
+
+# 数据集不进仓库
+*.csv

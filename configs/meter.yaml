@@ -1,0 +1,130 @@
+# ============================================================
+# HDAAGT-meter | 米制（CE-Pos）：1024 类 softmax，但类中心是米
+#   输入：CSV 里的像素格 × px_per_m 直接换算成米；派生特征全部关闭（只留 7 列原始量）
+#   输出：每个 (时步, 槽位) 每轴 1024 类 logits，第 k 类代表 (k−511.5)×0.293 m
+#   损失：交叉熵（目标 = 真值米坐标折算出的类编号）→ 与分类版同样是**有界梯度**
+#   评测：期望值 Σp·c_k 解码成米，ADE/FDE 直接以米报出（车口径，空槽不计）
+# 为什么这样改：
+#   之前把输出换成无界回归（μ + b），丢掉了原版两道保护（softmax 有界、∂CE/∂logits∈[−1,1]），
+#   于是第 4 轮就 nan；再在损失端加 tanh/Huber 兜底，又要么学不动要么被夹成加权 L1。
+#   本版本把"有界性"交还给 softmax，只把**网格的含义**从 0.15 m/格换成 0.293 m/格、
+#   从"像素"换成"米"，其余结构与损失尽量贴回原版。
+# ============================================================
+
+model_name: "HDAAGT"
+description: "meter | SinD(Tianjin+Xian) | 3s-3s | 连续坐标回归+车体系残差 | Nnodes64 | lr9e-4 b64 | 64ep | seed42 | cuda:2"
+verbal: true
+
+# ★ 换成单地区原始数据：Fisheye-sind-big.csv 是拼接版，帧号跨度 109000 但只有
+#   21000 帧有数据（80.7% 是空档），按固定 100 帧切 scenelet 时 80.6% 的样本
+#   落在空档上、一辆车都没有 —— 这是 ADE 卡在 3.4 的真正原因。
+#   Fisheye-sinD.csv 帧号 0~11598 完全连续（缺失帧 0%），每个 scenelet 内有 20~35 辆车。
+detection_path: '/home/ky1/sjkx/data/Fisheye-sinD.csv'
+generate_data: true            # 必须 true：旧 Pickled 缓存是"像素格"口径，换了单位必须重建
+Load_Model: false
+Load_Model_Path: 'Pickled/best_trained_model.pth'
+Train: true
+Test: true
+
+# ---------- 模型结构 ----------
+hidden_size: 128
+num_heads: 4
+Nnodes: 64                      # 槽位上限（与同学版一致）。原 48 会在 ConsistensyCheck 里
+                                # 截断超出的车辆 ID（Sc[:Nnodes]），实测把填充率压到 5.8%。
+
+# ---------- 输出表示（本次改造的核心） ----------
+decode_mode: 'expect'           # 解码：'expect'(期望值, 亚类精度) | 'topk5' | 'argmax'
+
+# ---------- 运动分支（models/motion/） ----------
+motion_baseline: 'constant_velocity'   # 'constant_velocity' = 匀速外推为基线；'none' = 纯网络
+# 拟合速度用最近多少个采样步（最小二乘，已中心化后求解）。
+# 5 → 10：中距车（5~15 m）常常"最近 5 帧里有遮挡"，有效点不足导致拟合失败；
+# 放宽到 10 帧后仍只向后看，因果性不受影响，但要求更长时间的一致性，
+# 能显著降低"速度被判为 0 ⇒ 基线停在原地"的概率。
+velocity_fit_steps: 10
+# ★ 残差幅度上限 = residual_scale_m * ((t+1)/T)^1.5
+#   历史记录：5.0 时网络用满修正空间却修错方向（ADE 0.4766 → 0.5867）；
+#   0.5 时又矫枉过正 —— 基线一旦偏 8 m，网络最多补 0.5 m，救不回来。
+#   分组诊断显示中距组（5~15 m）ADE 7.97 ≈ 真实位移，说明基线整段跑偏。
+#   2.0 允许网络纠正基线的量级误差，又不足以学出无法泛化的大幅摆动。
+residual_scale_m: 2.0
+frame_rate_hz: 10.0                    # 采样率；速度→m/s 的换算依据（SinD ≈ 10 fps）
+use_encoder_context: true              # true = 主干(DAAG/时序)隐状态并入运动头做融合
+                                       # false = 纯运动模型（基线+MLP），用于消融对比
+max_coord_m: 10000.0                   # 外推结果坐标上限（防病态速度把基线甩飞）
+                                       # 注意：coord_origin_m / coord_scale_m 定义在下方
+                                       # "坐标编码"一节，运动头与主干共用同一组值。
+
+# ---------- 回归损失 ----------
+regression_loss: 'ade_fde'      # 'ade_fde' = ADE + w*FDE（直接对齐指标，默认）
+                                # 'smooth_l1' = 逐点鲁棒回归
+smooth_l1_beta_m: 1.0           # smooth_l1 的 β（米）
+fde_loss_weight: 0.5            # ade_fde 里 FDE 项的权重
+
+# ---------- 米制换算（utilz/coords.py） ----------
+# （px_per_m 已统一挪到下方"坐标系"一节，此处不再重复定义，避免 YAML 重复键覆盖）
+pos_classes: 1024               # 每轴类数（与 pos_embedding_dict_size 一致）
+pos_range: 300.0                # 类中心覆盖的米制量程（±150 m）
+input_grid_size: 1024           # 输入侧 Embedding 行号上限（coord_mlp=false 时才用到）
+
+# ---------- 数据列与嵌入（与论文一致） ----------
+Headers: ['Frame', 'ID', 'BBx', 'BBy','W', 'L' , 'Cls','Tr1', 'Tr2', 'Tr3', 'Tr4', 'Zone', 'Xreal', 'Yreal']
+# ★ P3 关键修正：坐标改用 Xreal/Yreal（第 12、13 列，真实米坐标），不再用 BBx/BBy。
+#   实测证据：BBx=586 而 Xreal=31.38，586×0.15=87.9 ≠ 31.38；
+#   且 BBx→Xreal 线性拟合残差 11.8 m（比 ADE 目标还大一个数量级），
+#   说明二者之间不是纯缩放（含透视/畸变），用 BBx 永远无法还原真实空间关系。
+#   新布局：0=Xreal, 1=Yreal, 2=Zone, 3..6=Tr1..Tr4（与 xy_indx=[0,1] 一致）
+Columns_to_keep: [12, 13, 11, 7, 8, 9, 10]
+NFeatures: 7                    # Xreal, Yreal, Zone, Tr1..Tr4（派生特征全关）
+
+trf_embedding_dict_size: [12, 9, 9, 9, 9]
+trf_embedding_dim: [48, 40, 40, 40, 40]
+
+pos_embedding_dict_size: [1024, 1024]
+pos_embedding_dim: [128, 128]
+
+# ---------- P2/P3：坐标编码方式 ----------
+coord_mlp: true                 # true  = 连续米坐标 → LayerNorm+GELU+MLP（无损、无词表截断）
+                                # false = 原做法：米 → 整数行号 → Embedding 查表
+# ★ P3：坐标系换成 Xreal/Yreal 后，归一化参数按真实米的分布重算（x 与 y 各自不同）
+coord_origin_m: [0.445, 18.887]     # = (min+max)/2，对应 Xreal / Yreal（Fisheye-sinD 实测）
+coord_scale_m: [28.995, 45.386]     # = (max-min)/2，使归一化后落在 [-1, 1]
+                                    # 依据：Xreal -28.55~29.44，Yreal -26.50~64.27
+xy_indx: [0, 1]
+Traffic_indx: [2, 3, 4, 5, 6]   # 无派生特征时 layout.py 会把 Zone 挪到线性分支，此处会被自动更正
+Linear_indx: []                 # 同上：由 layout.resolve() 自动填成 [2]
+
+# ★ P3：Xreal/Yreal 已经是米，不得再乘 px_per_m（否则整体缩小 6.7 倍）
+px_per_m: 1.0
+# 邻接矩阵的归一化尺度（米）。原来靠 px_per_m × input_grid_size = 153.6 m 隐式得到，
+# 换成 Xreal/Yreal 后那个式子会变成 1024，必须显式给出。
+# 取 Xreal 跨度 136.9 m 与 Yreal 跨度 79.1 m 的均值量级 ≈ 150 m（与旧值同量级，最稳）。
+adjacency_scale_m: 74.0
+
+# ---------- 时序窗口 ----------
+sl: 30
+future: 30
+sw: 4
+sn: 10
+dwn_smple: 1                    # 1 = 30 帧全用（3s 历史 / 3s 未来）；2 = 下采样成 15 帧
+                                # ★ 已从 2 改为 1：时间维翻倍，显存约 4×，batch_size 同步下调
+
+# ---------- 数据增强 ----------
+noise_multiply: 5
+# ★ P3 修正：noise_amp 的实际幅度 = noise_amp × px_per_m（米）。
+#   原来是 3 × 0.15 = 0.45 m；换 Xreal 后 px_per_m=1.0，若仍写 3 就变成 ±3 m 的噪声，
+#   而 ADE 目标是 0.5 m 级别 —— 等于把输入坐标彻底打乱，实测把 ADE 从 1.20 打到 4.13。
+#   这里显式写成 0.45，使米制幅度与改造前一致，不再依赖 px_per_m。
+noise_amp: 0.45                 # 米（= 3 格 × 0.15）
+noise_ratio: 0.5
+
+# ---------- 训练 ----------
+learning_rate: !!float 9e-4     # 与分类基线一致：CE 的梯度上限是 1，9e-4 是作者验证过的步长
+schd_stepzise: 16               # 每 16 轮 lr ×= gamma（64 轮时衰减 3 次：16/32/48）
+gamma: 0.2
+epochs: 64                      # 原版 128；实测第 14~19 轮测试 ADE 已在 0.75 m 附近平台化
+patience_limit: 8
+clip: 0.25                      # CE 的 ∂L/∂logits ∈ [−1,1]，0.25 足够且安全
+batch_size: 64                  # dwn_smple=1（30 帧）时显存约 4×，128 会 OOM；64 是安全值
+device: 'cuda:2'
+seed: 42

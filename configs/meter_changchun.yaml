@@ -1,0 +1,113 @@
+# ============================================================
+# HDAAGT-meter | 同学的长春数据集（changchun_signals_with_first_car）
+#
+# 目的：用我们自己的模型跑他的数据，检验效果能否复现。
+#
+# 数据来源：~/sjkx/data/changchun_14col.csv
+#           = tools/convert_changchun.py 从同学的原始 CSV 转出来的 14 列版本
+#
+# 本数据集实测（转换后统计）：
+#   442,675 行 / 15,397 帧 / 1,411 辆车
+#   帧号 0~15396，缺失 0 帧（完全连续）
+#   每帧车辆：中位 28，均值 28.8，最大 46  → Nnodes=64 够用
+#   Xreal -63.93 ~ 24.22，Yreal -82.81 ~ 76.36
+#   Zone 取值 0~9
+#   灯组只有 2 路（原列名 '1'、'2'），已映射到 0..8；Tr3/Tr4 填 0（padding）
+#
+# 与 meter.yaml 的差异只有三项：detection_path / 坐标归一化 / 邻接尺度。
+# 其余超参全部沿用已在 SinD 上验证过的配置，保证两边的模型结构完全一致。
+# ============================================================
+
+model_name: "HDAAGT"
+description: "meter | Changchun(同学数据集) | 3s-3s | 连续坐标回归+车体系残差 | Nnodes64 | lr9e-4 b64 | 64ep"
+verbal: true
+
+detection_path: '/home/ky1/sjkx/data/changchun_14col.csv'
+generate_data: true            # 首次必须 true：换数据集要重建 Pickled 缓存
+Load_Model: false
+Load_Model_Path: 'Pickled/best_trained_model.pth'
+Train: true
+Test: true
+
+# ---------- 模型结构 ----------
+hidden_size: 128
+num_heads: 4
+# 实测每帧最多 46 辆车，64 个槽位留足余量（ConsistensyCheck 按 Sc[:Nnodes] 截断）
+Nnodes: 64
+
+# ---------- 运动分支（models/motion/） ----------
+motion_baseline: 'constant_velocity'   # 匀速外推为基线
+velocity_fit_steps: 10                 # 速度最小二乘用最近 10 步（已中心化）
+residual_scale_m: 2.0                  # 残差幅度上限（远端）= 2.0 m
+frame_rate_hz: 10.0                    # 他的配置写 9.99，这里取 10.0；
+                                       # 只影响速度上限（25/10=2.5 vs 25/9.99=2.5025），可忽略
+use_encoder_context: true              # 主干上下文并入运动头
+max_coord_m: 10000.0                   # 外推坐标上限（防脏数据）
+
+# ---------- 回归损失 ----------
+regression_loss: 'ade_fde'      # ADE + 0.5·FDE
+smooth_l1_beta_m: 1.0
+fde_loss_weight: 0.5
+
+# ---------- 坐标刻度（仅日志/可视化参考） ----------
+pos_classes: 1024
+pos_range: 300.0
+input_grid_size: 1024
+
+# ---------- 数据列（与 SinD 完全一致） ----------
+Headers: ['Frame', 'ID', 'BBx', 'BBy', 'W', 'L', 'Cls', 'Tr1', 'Tr2', 'Tr3', 'Tr4', 'Zone', 'Xreal', 'Yreal']
+# 转换后的 CSV 就是这 14 列。其中 BBx/BBy/W/L 是占位 0、Cls 原样保留，
+# 但它们都不在 Columns_to_keep 里，永不参与计算。
+# Zone 必须落在第 11 列 —— utilz/utils.py:346 硬编码了 Traffic_data[..., 11]。
+Columns_to_keep: [12, 13, 11, 7, 8, 9, 10]
+NFeatures: 7                    # Xreal, Yreal, Zone, Tr1..Tr4
+
+trf_embedding_dict_size: [12, 9, 9, 9, 9]
+trf_embedding_dim: [48, 40, 40, 40, 40]
+
+pos_embedding_dict_size: [1024, 1024]
+pos_embedding_dim: [128, 128]
+
+# ---------- 坐标编码方式 ----------
+coord_mlp: true
+# 按本数据集实测范围重算，使两轴都恰好归一化到 [-1, 1]
+coord_origin_m: [-19.857698, -3.226624]    # = (min+max)/2
+coord_scale_m: [44.077187, 79.585198]      # = (max-min)/2
+                                           # 依据：Xreal -63.93~24.22，Yreal -82.81~76.36
+xy_indx: [0, 1]
+Traffic_indx: [2, 3, 4, 5, 6]   # layout.resolve() 会把 Zone 挪到线性分支
+Linear_indx: []                 # 同上：自动填成 [2]
+
+px_per_m: 1.0                   # Xreal/Yreal 已经是米
+# 邻接归一化尺度（米）：X 跨度 88.2、Y 跨度 159.2，取均值 ≈ 123.7
+adjacency_scale_m: 123.7
+
+# ---------- 时序窗口 ----------
+sl: 30                          # 3 秒历史
+future: 30                      # 3 秒未来
+sw: 4
+sn: 10
+dwn_smple: 1                    # 1 = 30 帧全用
+# scenelet_len = 30+30+4×10 = 100 帧
+# 15397 帧 ⇒ 153 个 scenelet × 10 窗 = 1530 个候选窗
+# 按 70/15/15 划分 ⇒ 测试集约 230 窗（同学的报告是 240 个测试窗，规模可比）
+
+# ---------- 数据增强 ----------
+noise_multiply: 5               # 数据集规模与 SinD 相当，沿用 5 倍增强
+noise_amp: 0.45                 # 米（= 3 格 × 0.15）
+noise_ratio: 0.5
+
+# ---------- 数据划分 ----------
+train_ratio: 0.70
+val_ratio: 0.15
+
+# ---------- 训练 ----------
+learning_rate: !!float 9e-4
+schd_stepzise: 16
+gamma: 0.2
+epochs: 64
+patience_limit: 8
+clip: 0.25
+batch_size: 64
+device: 'cuda:2'
+seed: 42

@@ -1,0 +1,112 @@
+# ============================================================
+# HDAAGT-meter | SinD_v2_full_merged 数据集
+#
+# 与 meter.yaml 的唯一区别是数据源相关的四项：
+#   detection_path / Nnodes / coord_origin_m+coord_scale_m / adjacency_scale_m
+# 其余超参（lr、batch、velocity_fit_steps、residual_scale_m 等）全部沿用
+# 已在 Fisheye-sinD 上验证过的 r8 配置，便于两个数据集横向对比。
+#
+# 本数据集实测（2025-12 统计）：
+#   14,895,999 行 / 813,857 帧 / 41,801 辆车
+#   帧号 0~814799，缺失 943 帧（0.1%，连续，不会出现拼接数据的空档问题）
+#   每帧车辆：中位 15，均值 18.3，最大 77
+#   Xreal -95.88 ~ 75.56，Yreal -82.81 ~ 76.36
+#   Zone 恒为 0（无路灯信息，等价于把灯色输入整体屏蔽）
+#   24 列，前 14 列与 Fisheye-sinD 同构，后 10 列（派生特征）本配置忽略
+# ============================================================
+
+model_name: "HDAAGT"
+description: "meter | SinD_v2_full_merged | 3s-3s | 连续坐标回归+车体系残差 | Nnodes96 | lr9e-4 b64 | 64ep | seed42"
+verbal: true
+
+detection_path: '/home/ky1/sjkx/data/SinD_v2_full_merged.csv'
+generate_data: true            # 首次必须 true：新数据集要重建 Pickled 缓存
+Load_Model: false
+Load_Model_Path: 'Pickled/best_trained_model.pth'
+Train: true
+Test: true
+
+# ---------- 模型结构 ----------
+hidden_size: 128
+num_heads: 4
+# 本数据集每帧最多 77 辆车，取 96 留 25% 余量。
+# ConsistensyCheck 会按 Sc[:Nnodes] 截断，Nnodes 小于实际车数就会丢车。
+Nnodes: 96
+
+# ---------- 运动分支（models/motion/） ----------
+motion_baseline: 'constant_velocity'   # 'constant_velocity' = 匀速外推为基线；'none' = 纯网络
+velocity_fit_steps: 10                 # 速度最小二乘用最近 10 步（已中心化）
+residual_scale_m: 2.0                  # 残差幅度上限 = 2.0 * ((t+1)/T)^1.5
+frame_rate_hz: 10.0                    # 采样率；速度→m/s 的换算依据
+use_encoder_context: true              # 主干隐状态并入运动头做融合
+max_coord_m: 10000.0                   # 外推结果坐标上限（防病态速度把基线甩飞）
+
+# ---------- 回归损失 ----------
+regression_loss: 'ade_fde'      # ADE + w*FDE（直接对齐评测指标）
+smooth_l1_beta_m: 1.0           # smooth_l1 的 β（米），仅在 regression_loss='smooth_l1' 时用
+fde_loss_weight: 0.5            # ade_fde 里 FDE 项的权重
+
+# ---------- 坐标刻度（仅日志/可视化参考，回归路径不依赖） ----------
+pos_classes: 1024
+pos_range: 300.0
+input_grid_size: 1024           # 只在 coord_mlp=false 的旧 Embedding 回退分支里用到
+
+# ---------- 数据列 ----------
+Headers: ['Frame', 'ID', 'BBx', 'BBy', 'W', 'L', 'Cls', 'Tr1', 'Tr2', 'Tr3', 'Tr4', 'Zone', 'Xreal', 'Yreal']
+# 取 Xreal(12) / Yreal(13) / Zone(11) / Tr1..Tr4(7..10)，与 SinD 完全一致。
+# CSV 没有表头行，这 14 个名字是约定；第 15~24 列（派生特征）不读。
+#   新布局：0=Xreal, 1=Yreal, 2=Zone, 3..6=Tr1..Tr4（与 xy_indx=[0,1] 一致）
+Columns_to_keep: [12, 13, 11, 7, 8, 9, 10]
+NFeatures: 7
+
+trf_embedding_dict_size: [12, 9, 9, 9, 9]
+trf_embedding_dim: [48, 40, 40, 40, 40]
+
+pos_embedding_dict_size: [1024, 1024]
+pos_embedding_dim: [128, 128]
+
+# ---------- 坐标编码方式 ----------
+coord_mlp: true                 # 连续米坐标 → LayerNorm+GELU+MLP（无损、无词表截断）
+# 归一化参数按本数据集实测范围重算，使两轴都落在 [-1, 1]
+coord_origin_m: [-10.160, -3.225]   # = (min+max)/2
+coord_scale_m: [85.720, 79.585]     # = (max-min)/2
+                                    # 依据：Xreal -95.88~75.56，Yreal -82.81~76.36
+xy_indx: [0, 1]
+Traffic_indx: [2, 3, 4, 5, 6]   # layout.resolve() 会把 Zone 挪到线性分支
+Linear_indx: []                 # 同上：由 layout.resolve() 自动填成 [2]
+
+px_per_m: 1.0                   # Xreal/Yreal 已经是米，不再乘换算率
+# 邻接矩阵归一化尺度（米）。取 X 跨度 171.4 m 与 Y 跨度 159.2 m 的均值 ≈ 165 m。
+# 原 sinD 用同样方法得 74 m（跨度 92 m），两者口径一致。
+adjacency_scale_m: 165.0
+
+# ---------- 时序窗口 ----------
+sl: 30
+future: 30
+sw: 4
+sn: 10
+dwn_smple: 1                    # 1 = 30 帧全用（3s 历史 / 3s 未来）
+
+# ---------- 数据增强 ----------
+# 本数据集已有 14.9M 行（约 Fisheye-sinD 的 60 倍），5 倍加噪会把训练集推到
+# 数百万样本、单轮时间不可接受。降到 2 倍，既保留正则效果又控制规模。
+noise_multiply: 2
+noise_amp: 0.45                 # 米（= 3 格 × 0.15，与 sinD 配置一致）
+noise_ratio: 0.5
+
+# ---------- 数据划分 ----------
+# 原来是 0.9/0.1 ⇒ val_size 恒为 0，验证集不存在、早停只能看训练 loss。
+# 改成 70/15/15，早停看验证集。
+train_ratio: 0.70
+val_ratio: 0.15
+
+# ---------- 训练 ----------
+learning_rate: !!float 9e-4
+schd_stepzise: 16               # 每 16 轮 lr ×= gamma
+gamma: 0.2
+epochs: 64
+patience_limit: 8
+clip: 0.25
+batch_size: 64                  # Nnodes 96 使邻接矩阵显存 ×2.25，64 仍是安全值
+device: 'cuda:2'
+seed: 42
