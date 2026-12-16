@@ -120,6 +120,7 @@ class DAAG_Layer(nn.Module):
         score = torch.einsum("bsihf, bsjhf->bsihj", [q, k])/ ((self.n_hidden*self.n_heads*n_nodes)**0.5)
         # 计算原始注意力分数
         score = score.masked_fill(Adj_mat, -1e6) # 应用邻接掩码-距离远的车辆对，注意力分数被压制到几乎为 0
+        score = torch.clamp(score, min=-30.0, max=30.0)  # 防 exp 溢出（正常分数远小于 30，不影响行为）
         score = torch.exp(score).sum(-1).unsqueeze(-1)
         # 聚合注意力分数
         score = self.scoreatt(score)
@@ -204,13 +205,19 @@ def target_mask0(trgt, num_head, device="cuda:3"): # 比 target_mask 多了一�
         mask = mask.repeat_interleave(num_head,dim=0)
     return mask == 0
 
-def create_src_mask(src): # src => [B, SL, Nnodes, Features] 源序列掩码
-    mask = src[:,:,:, 1] == 0
+def create_src_mask(src, empty_idx=1): # src => [B, SL, Nnodes, Features] 源序列掩码
+    mask = src[:,:,:, empty_idx] == 0
+    # 防止某辆车在所有时间步都被 mask：MultiheadAttention 对整行 -inf 做 softmax 会得到 NaN
+    # （米制下 SOS/EOS 的 Valid=0，空槽会全 mask；网格下 SOS/EOS 是 1008/1016 非零所以不会触发）
+    all_masked = mask.all(dim=1)               # [B, N]
+    if all_masked.any():
+        mask = mask.clone()
+        mask[:, -1, :] = mask[:, -1, :] & ~all_masked  # 至少保留最后一帧不 mask
     return mask.permute(0,2,1).reshape(-1, src.size(1)) 
     # out => [B* Nnodes, SL]
 
 def attach_sos_eos(src, sos, eos): # src => [B, SL0, Nnodes, Features] 序列起止标记
-    sos = sos.to(src.device)  # 确保与 src 同设备
-    eos = eos.to(src.device)  # 确保与 src 同设备
+    sos = sos.to(src.device).to(src.dtype)  # 确保与 src 同设备、同 dtype（网格=long，米制=float）
+    eos = eos.to(src.device).to(src.dtype)  # 确保与 src 同设备、同 dtype
     return torch.cat((sos.repeat(src.size(0),1,1,1), src, eos.repeat(src.size(0),1,1,1)), dim=1) # out => [B, SL0+2, Nnodes, Features]
 

@@ -12,9 +12,9 @@ utilz/features.py —— 特征工程的唯一出口（注册表 + 按注册顺�
 通道编号（启用 road_state 时）
 -----------------------------
 0..6   原始 7 列（x, y, Zone, Tr1..Tr4）
-7..14  base：dx, dy, heading, xc, yc, Rc, xc², yc²
-15..21 kinematics：ax, ay, vx3, vy3, turn_sin, turn_cos, dspeed
-22..29 road_state：occ, zone_cnt, zone_stop, zone_speed, near_cnt, age, is_new, frame_frac
+7..13  base：dx, dy, xc, yc, Rc, xc², yc²（已移除伪朝向 atan2(xc,yc)）
+14..20 kinematics：ax, ay, vx3, vy3, turn_sin, turn_cos, dspeed
+21..28 road_state：occ, zone_cnt, zone_stop, zone_speed, near_cnt, age, is_new, frame_frac
 """
 import torch
 
@@ -28,23 +28,38 @@ def _common(fs, cfg):
     y = fs[:, :, i1].unsqueeze(2)
     dx = torch.diff(x, n=1, append=x[-1:, :], dim=0)   # 与旧版一致（前向差分）
     dy = torch.diff(y, n=1, append=y[-1:, :], dim=0)
-    flg = y != 0                                       # 空位标记（BBy 为 0）
+    if cfg.get('output_mode') in ('regression', 'gmm'):
+        # 米制下 (0,0) 是合法坐标，空槽必须用显式 Valid 列判断
+        flg = (fs[:, :, cfg['valid_index']] != 0).unsqueeze(2)
+    else:
+        flg = y != 0                                   # 空位标记（BBy 为 0）
     return dict(fs=fs, x=x, y=y, dx=dx, dy=dy, flg=flg)
 
 
 # ----------------------------------------------------------------------------
-# 组 1：base —— 8 个坐标派生特征（原版逻辑，逐位搬过来）
+# 组 1：base —— 7 个坐标派生特征（已删除伪朝向 heading，真航向由 official_kinematics 提供）
 # ----------------------------------------------------------------------------
 def build_base(c, cfg):
     x, y, flg = c['x'], c['y'], c['flg']
+    if cfg.get('output_mode') in ('regression', 'gmm'):
+        cx, cy = float(cfg['centre'][0]), float(cfg['centre'][1])
+        sx, sy = float(cfg['coord_scale'][0]), float(cfg['coord_scale'][1])
+        vs = float(cfg.get('vel_scale', 2.0))
+        xc = ((x - cx) / sx) * flg      # 归一化 x 坐标（约 [-1,1]）
+        yc = ((y - cy) / sy) * flg
+        xc2 = xc ** 2
+        yc2 = yc ** 2
+        Rc = torch.sqrt(xc ** 2 + yc ** 2) * flg
+        dxn = c['dx'] / vs * flg        # m/frame 归一化到 O(1)
+        dyn = c['dy'] / vs * flg
+        return torch.cat((dxn, dyn, xc, yc, Rc, xc2, yc2), dim=2)
     centre_x, centre_y = cfg['Centre'][0], cfg['Centre'][1]
     xc = ((x - centre_x) / centre_x) * flg      # 归一化 x 坐标
     yc = ((y - centre_y) / centre_y) * flg      # 归一化 y 坐标
     xc2 = xc ** 2
     yc2 = yc ** 2
     Rc = torch.sqrt(xc ** 2 + yc ** 2) * flg
-    heading = torch.atan2(xc, yc) * flg
-    return torch.cat((c['dx'], c['dy'], heading, xc, yc, Rc, xc2, yc2), dim=2)
+    return torch.cat((c['dx'], c['dy'], xc, yc, Rc, xc2, yc2), dim=2)
 
 
 # ----------------------------------------------------------------------------
@@ -59,6 +74,8 @@ def build_kinematics(c, cfg):
     ay = torch.zeros_like(dy)
     ax[1:] = dx[1:] - dx[:-1]
     ay[1:] = dy[1:] - dy[:-1]
+    ax = ax * flg
+    ay = ay * flg
     # (2) k=3 帧平均速度（历史不足则填 0）
     k3 = 3
     x3 = torch.zeros_like(x)
@@ -155,26 +172,52 @@ def build_road_state(c, cfg):
 
 
 # ----------------------------------------------------------------------------
+# 组 4：official_kinematics —— 官方 SinD 已经给好的运动学量（本次新增，第一优先）
+#   vx/vy/ax/ay（地面系速度/加速度）、v_lon/v_lat/a_lon/a_lat（车体系纵向/横向）、
+#   yaw_rad（车身朝向）/ heading_rad（运动方向）。
+#   角度用 sin/cos 两个通道，避免 0/2π 的环绕跳变；速度/加速度除以典型量纲保持 O(1)。
+#   这些列由 convert_sind_to_hdaagt.py 写进 CSV，再由 config 的 aux_columns_to_keep 选入。
+# ----------------------------------------------------------------------------
+def build_official_kinematics(c, cfg):
+    aux = c['aux']  # (T, N, 10): vx,vy,ax,ay,v_lon,v_lat,a_lon,a_lat,yaw,heading
+    flg = c['flg']  # (T, N, 1)，空槽为 0
+    if aux.size(-1) != 10:
+        raise RuntimeError(
+            "official_kinematics 需要 10 个 aux 列（vx,vy,ax,ay,v_lon,v_lat,a_lon,a_lat,yaw,heading），"
+            "实际 %d 个；请检查 config 的 aux_columns_to_keep 是否与 CSV 列对齐" % aux.size(-1))
+    vx, vy, ax, ay, v_lon, v_lat, a_lon, a_lat, yaw, heading = torch.unbind(aux, dim=2)
+    feat = torch.stack([
+        vx / 10.0, vy / 10.0,
+        ax / 5.0, ay / 5.0,
+        v_lon / 10.0, v_lat / 10.0,
+        a_lon / 5.0, a_lat / 5.0,
+        torch.sin(yaw), torch.cos(yaw),
+        torch.sin(heading), torch.cos(heading),
+    ], dim=2)
+    return feat * flg
+
+
+# ----------------------------------------------------------------------------
 # 注册表：通道数必须与 build 函数实际返回的宽度一致（build_features 会断言）
 # 顺序 = 通道顺序，新增组请加在末尾（保证老通道号不漂）
 # ----------------------------------------------------------------------------
 REGISTRY = {
-    'base':       (build_base,       8),
+    'base':       (build_base,       7),
     'kinematics': (build_kinematics, 7),
     'road_state': (build_road_state, 8),
+    'official_kinematics': (build_official_kinematics, 12),
 }
 
-# 各组默认开关：base 永远开；其余不写 key 时用这里的默认值
+# 各组默认开关：base 默认开（可用 use_base: false 关闭）；其余不写 key 时用这里的默认值
 DEFAULT_ON = {
     'base':       True,
     'kinematics': True,
     'road_state': False,   # 新特征默认关 → 不写 key 的配置行为与旧版完全一致
+    'official_kinematics': False,
 }
 
 
 def is_enabled(name, cfg):
-    if name == 'base':
-        return True
     return bool(cfg.get('use_' + name, DEFAULT_ON.get(name, False)))
 
 
@@ -187,9 +230,18 @@ def n_derived(cfg):
 
 
 def build_features(fs, cfg):
-    """按注册顺序拼接：原始列 + 各启用组。返回 (T, N, 7 + Σn)。"""
-    c = _common(fs, cfg)
-    out = [fs]
+    """按注册顺序拼接：原始列 + 各启用组。返回 (T, N, NFeatures + Σn)。
+
+    fs 的前 NFeatures 个通道是“原始列”（xy / Zone / 路灯），之后可以跟 aux 列
+    （例如官方运动学 vx/vy/…）。aux 列只用于派生特征，不直接作为模型输入，
+    因此不会让 input_size 无谓膨胀，也不会把未归一化的 m/s 直接喂进线性分支。
+    """
+    n_base = len(cfg['Columns_to_keep']) + (1 if cfg.get('append_valid') else 0)
+    fs_base = fs[:, :, :n_base]
+    fs_aux = fs[:, :, n_base:]
+    c = _common(fs_base, cfg)
+    c['aux'] = fs_aux
+    out = [fs_base]
     for name, (fn, n) in REGISTRY.items():
         if not is_enabled(name, cfg):
             continue

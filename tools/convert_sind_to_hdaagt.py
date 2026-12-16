@@ -1,9 +1,15 @@
-"""Convert one official SinD vehicle recording to HDAAGT's mask-aware CSV.
+"""Convert one official SinD vehicle recording to a feature-complete HDAAGT CSV.
+
+The output keeps HDAAGT's original columns plus the official kinematics that the
+SinD `Veh_smoothed_tracks.csv` already provides (vx/vy/ax/ay/v_lon/v_lat/a_lon/
+a_lat/yaw_rad/heading_rad). The CSV is meant to be the single source of truth:
+which columns actually become model inputs is decided later by the config's
+`Columns_to_keep` / `aux_columns_to_keep`, not hardcoded here.
 
 Valid position tokens occupy 1..1023 (0 is padding). SinD raw signal states
-0/1/3 (red/green/yellow) are recoded to 1/2/3. Five independent mask columns
-encode Zone and four signal-channel availability; they are never inferred from
-the category value. Pedestrians are excluded by reading Veh_smoothed_tracks.
+0/1/3 (red/green/yellow) are recoded to 1/2/3; token 0 means missing/unknown and
+is handled by the model's embedding `padding_idx=0`, so no separate mask columns
+are needed. Pedestrians are excluded by reading Veh_smoothed_tracks.
 """
 
 from __future__ import annotations
@@ -11,16 +17,26 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 from pathlib import Path
 
 
 OUT_HEADERS = [
     "Frame", "ID", "BBx", "BBy", "W", "L", "Cls",
     "Tr1", "Tr2", "Tr3", "Tr4", "Zone", "Xreal", "Yreal",
-    "ZoneMask", "Tr1Mask", "Tr2Mask", "Tr3Mask", "Tr4Mask",
+    "vx", "vy", "ax", "ay", "v_lon", "v_lat", "a_lon", "a_lat",
+    "yaw_rad", "heading_rad",
 ]
 
 STATE_MAP = {0: 1, 1: 2, 3: 3}  # red, green, yellow; token 0 remains missing/padding
+
+
+def _num(row: dict, key: str, default: float = 0.0) -> float:
+    try:
+        value = row.get(key)
+        return float(value) if value not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
 
 
 def find_traffic_file(scene_dir: Path) -> Path | None:
@@ -28,43 +44,61 @@ def find_traffic_file(scene_dir: Path) -> Path | None:
     return candidates[0] if candidates else None
 
 
-def read_traffic(path: Path | None) -> tuple[list[tuple[float, list[int], list[int]]], list[str]]:
+def _light_id(field: str) -> int | None:
+    match = re.search(r"(\d+)\s*$", field.strip())
+    return int(match.group(1)) if match else None
+
+
+def read_traffic(
+    path: Path | None,
+    light_ids: list[int] | None = None,
+) -> tuple[list[tuple[float, list[int]]], list[str]]:
     if path is None:
         return [], []
-    result: list[tuple[float, list[int], list[int]]] = []
+    result: list[tuple[float, list[int]]] = []
     with path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
         fields = reader.fieldnames or []
-        light_fields = [f for f in fields if "vehicle traffic light" in f.lower()]
+        vehicle_fields = [f for f in fields if "vehicle traffic light" in f.lower()]
+        generic_fields = [f for f in fields if "traffic light" in f.lower() or "trafficlight" in f.lower()]
+        if light_ids is not None:
+            candidates = vehicle_fields or generic_fields
+            by_id = {}
+            for position, field in enumerate(candidates, start=1):
+                lid = _light_id(field)
+                by_id[lid if lid is not None else position] = field
+            light_fields = []
+            for lid in light_ids:
+                if lid not in by_id:
+                    raise ValueError(
+                        f"Traffic light ID {lid} not found in {path}; available: {sorted(by_id)}"
+                    )
+                light_fields.append(by_id[lid])
+        else:
+            light_fields = (vehicle_fields or generic_fields)[:4]
         if not light_fields:
-            light_fields = [f for f in fields if "traffic light" in f.lower() or "trafficlight" in f.lower()]
-        light_fields = light_fields[:4]
-        if not light_fields:
-            raise ValueError(f"No vehicle traffic-light columns found in {path}")
+            raise ValueError(f"No traffic-light columns found in {path}")
         for row in reader:
             timestamp = row.get("timestamp(ms)") or row.get("timestamp_ms") or row.get("timestamp")
             try:
                 timestamp_ms = float(timestamp)
             except (TypeError, ValueError):
                 continue
-            values, masks = [], []
+            values = []
             for field in light_fields:
                 try:
                     raw = row.get(field, "")
                     if raw is None or not raw.strip():
                         values.append(0)
-                        masks.append(0)
                         continue
                     value = int(float(raw))
                 except (TypeError, ValueError):
                     values.append(0)
-                    masks.append(0)
                     continue
                 if value not in STATE_MAP:
                     raise ValueError(f"Unexpected SinD signal state {value} in {path}")
                 values.append(STATE_MAP[value])
-                masks.append(1)
-            result.append((timestamp_ms, values, masks))
+            result.append((timestamp_ms, values))
     result.sort(key=lambda event: event[0])
     return result, light_fields
 
@@ -93,6 +127,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--traffic", type=Path)
     parser.add_argument(
+        "--light-ids",
+        default=None,
+        help="Comma-separated 1-based traffic-light IDs to keep (e.g. 2,4,6,8). "
+             "Defaults to the first available vehicle/light columns.",
+    )
+    parser.add_argument(
         "--agent-types",
         default="car,truck,bus,motorcycle",
         help="Comma-separated SinD classes to retain; ambiguous tricycles, bicycles and pedestrians are excluded by default.",
@@ -120,10 +160,15 @@ def main() -> None:
     if max_x <= min_x or max_y <= min_y:
         raise SystemExit("Coordinate range must be non-zero")
 
-    traffic_events, traffic_fields = read_traffic(args.traffic or find_traffic_file(args.vehicle.parent))
+    light_ids = None
+    if args.light_ids:
+        light_ids = [int(x.strip()) for x in args.light_ids.split(",") if x.strip()]
+    traffic_events, traffic_fields = read_traffic(
+        args.traffic or find_traffic_file(args.vehicle.parent),
+        light_ids,
+    )
     event_index = 0
     current_values = [0, 0, 0, 0]
-    current_masks = [0, 0, 0, 0]
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
@@ -140,35 +185,36 @@ def main() -> None:
             bx = max(1, min(1023, bx))
             by = max(1, min(1023, by))
             while event_index < len(traffic_events) and traffic_events[event_index][0] <= timestamp_ms:
-                _, values, masks = traffic_events[event_index]
-                for light_i, (value, mask) in enumerate(zip(values, masks)):
+                _, values = traffic_events[event_index]
+                for light_i, value in enumerate(values):
                     current_values[light_i] = value
-                    current_masks[light_i] = mask
                 event_index += 1
             lights = current_values[:]
-            light_masks = current_masks[:]
             lights += [0] * (4 - len(lights))
-            light_masks += [0] * (4 - len(light_masks))
             writer.writerow([
                 frame,
                 int(float(row["track_id"])),
                 bx,
                 by,
-                float(row.get("width", 0) or 0),
-                float(row.get("length", 0) or 0),
+                _num(row, "width"),
+                _num(row, "length"),
                 1,
                 *lights,
-                0,
+                0,   # Zone：SinD 车道/区域尚未映射
                 x,
                 y,
-                0,  # SinD lane/zone is not mapped in this first round.
-                *light_masks,
+                _num(row, "vx"), _num(row, "vy"),
+                _num(row, "ax"), _num(row, "ay"),
+                _num(row, "v_lon"), _num(row, "v_lat"),
+                _num(row, "a_lon"), _num(row, "a_lat"),
+                _num(row, "yaw_rad"), _num(row, "heading_rad"),
             ])
 
     print(f"Wrote {len(rows)} rows to {args.out}")
     print(f"Excluded {excluded_rows} rows outside vehicle classes: {sorted(allowed_agent_types)}")
     print(f"Coordinate bounds: x=[{min_x}, {max_x}], y=[{min_y}, {max_y}]")
     print(f"Vehicle signal columns used: {traffic_fields}")
+    print(f"Traffic light IDs used: {light_ids if light_ids is not None else 'auto (first available)'}")
     print(f"Signal states aligned by timestamp (ms); events: {len(traffic_events)}")
 
     meta_path = args.out.with_suffix(".meta.json")
@@ -186,10 +232,16 @@ def main() -> None:
         "source_vehicle_file": str(args.vehicle),
         "source_traffic_file": str(args.traffic or find_traffic_file(args.vehicle.parent)) if (args.traffic or find_traffic_file(args.vehicle.parent)) else None,
         "traffic_state_mapping": {"raw_0_red": 1, "raw_1_green": 2, "raw_3_yellow": 3, "0_reserved_for_missing": True},
+        "traffic_light_ids": light_ids if light_ids is not None else "auto",
         "traffic_alignment": "forward-fill traffic-light change events by timestamp_ms; unknown before first event",
-        "mask_columns": ["ZoneMask", "Tr1Mask", "Tr2Mask", "Tr3Mask", "Tr4Mask"],
-        "agent_mask": "one for each CSV vehicle row; Scene_Process writes zero for absent/padded agents",
+        "signal_missing_encoding": "token 0; the model embedding uses padding_idx=0, so missing/unknown signals contribute zero",
         "vehicle_only": True,
+        "official_kinematics_columns": [
+            "vx", "vy", "ax", "ay", "v_lon", "v_lat", "a_lon", "a_lat",
+            "yaw_rad", "heading_rad",
+        ],
+        "kinematics_units": "velocity m/s, acceleration m/s^2, angles rad "
+                            "(normalized in utilz/features.py before being fed to the model)",
         "included_agent_types": sorted(allowed_agent_types),
         "excluded_source_rows": excluded_rows,
     }

@@ -46,7 +46,7 @@ detection_path: '/home/ky1/sjkx/data/Fisheye-sind-big.csv'
 python tools/check_layout.py
 
 # ② 训练 + 测试（以 SinD-big 为例）
-python -u main.py -c configs/config_sind_big.yaml
+python -u main.py -c configs/config_sind_big_fixed.yaml
 
 # ③ 只看测试（不重训）
 #    把配置里的 Train 改 false、Test 改 true、Load_Model 改 true、generate_data 改 false

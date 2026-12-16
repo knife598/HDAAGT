@@ -44,9 +44,12 @@ class Layout(object):
         for g in self.groups:
             a, b = self.ranges()[g]
             parts.append("%s %d (%d~%d)" % (g, self.counts[g], a, b - 1))
-        return ("input_size=%d = " % self.input_size) + " + ".join(parts) + \
-               "；连续特征 Linear_indx=[%d..%d] 共 %d 个" % (
-                   self.linear_indx[0], self.linear_indx[-1], len(self.linear_indx))
+        if self.linear_indx:
+            lin = "；连续特征 Linear_indx=[%d..%d] 共 %d 个" % (
+                self.linear_indx[0], self.linear_indx[-1], len(self.linear_indx))
+        else:
+            lin = "；无连续特征（Linear_indx 为空）"
+        return ("input_size=%d = " % self.input_size) + " + ".join(parts) + lin
 
     def __repr__(self):
         return "<Layout %s>" % self.summary()
@@ -56,6 +59,8 @@ def resolve(config, fix_config=True):
     """按 features.REGISTRY + config 开关算出布局；默认顺手把 config 里的
     input_size / Linear_indx / Num_linear_inputs 写成一致的值（避免手写漂移）。"""
     n_raw = int(config['NFeatures'])
+    if config.get('append_valid'):
+        n_raw += 1   # Scene_Process 现场追加的 Valid 列也算 raw 块（不作为模型输入）
     groups = enabled_groups(config)
     counts = dict((g, REGISTRY[g][1]) for g in groups)
     lay = Layout(n_raw, groups, counts,

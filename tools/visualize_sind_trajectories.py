@@ -80,15 +80,6 @@ def grid_to_world(xy, metadata):
     return result
 
 
-def decode_top5(logits):
-    """Match the project's current top-5 probability-weighted coordinate decoder."""
-    import torch
-
-    probabilities = logits.softmax(dim=-1)
-    values, indices = torch.topk(probabilities, k=5, dim=-1)
-    return (indices * values).sum(dim=-1) / values.sum(dim=-1)
-
-
 def main() -> None:
     args = parse_args()
 
@@ -107,7 +98,9 @@ def main() -> None:
         ) from exc
 
     from models.HDAAGT import HDAAGT
-    from train_test import prep_model_input
+    from utilz.prep import prep_model_input
+    from utilz.layout import resolve as resolve_layout
+    from utilz.decode import decode_positions, gmm_decode_top1
 
     config_path = Path(args.config)
     if not config_path.is_file():
@@ -116,8 +109,10 @@ def main() -> None:
         config = yaml.safe_load(handle)
 
     config["NFeatures"] = len(config["Columns_to_keep"])
-    config["input_size"] = config["NFeatures"] + 9 + 8
     config["output_size"] = len(config["xy_indx"])
+    # 通道布局交给 utilz/layout.py 的账本算（input_size / Linear_indx / Num_linear_inputs），
+    # 不再手写 input_size 常量；与 main.py 的训练/测试路径保持一致。
+    resolve_layout(config)
     requested_device = args.device or str(config.get("device", "cpu"))
     if requested_device.startswith("cuda") and torch.cuda.is_available():
         device = torch.device(requested_device)
@@ -127,15 +122,17 @@ def main() -> None:
         device = torch.device("cpu")
     config["device"] = device
 
+    _n_pad = config["input_size"] - len(config["sos"])
     raw_sos = torch.tensor(config["sos"], dtype=torch.float32)
     raw_eos = torch.tensor(config["eos"], dtype=torch.float32)
-    config["sos"] = torch.cat((raw_sos, torch.zeros(17))).repeat(config["Nnodes"], 1).to(device)
-    config["eos"] = torch.cat((raw_eos, torch.zeros(17))).repeat(config["Nnodes"], 1).to(device)
+    config["sos"] = torch.cat((raw_sos, torch.zeros(_n_pad))).repeat(config["Nnodes"], 1).to(device)
+    config["eos"] = torch.cat((raw_eos, torch.zeros(_n_pad))).repeat(config["Nnodes"], 1).to(device)
 
     checkpoint_path = Path(args.checkpoint or config["Load_Model_Path"])
     if not checkpoint_path.is_file():
         raise SystemExit(f"Checkpoint not found: {checkpoint_path}")
-    split_dir = PROJECT_ROOT / "Pickled" / args.split
+    pickled_root = PROJECT_ROOT / config.get("pickle_dir", "Pickled")
+    split_dir = pickled_root / args.split
     required = [split_dir / "Scene.pt", split_dir / "Target.pt", split_dir / "Adj_Mat_Scene.pt"]
     missing = [str(path) for path in required if not path.is_file()]
     if missing:
@@ -164,12 +161,24 @@ def main() -> None:
     model.load_state_dict(state)
     model.eval()
 
+    out_mode = config.get("output_mode", "grid")
+    coords_are_meters = out_mode in ("regression", "gmm")
+    last_obs = sample_scene[0, -1:, :, :2].to(device)  # [1, N, 2] 最后观测（米或 token）
+
     with torch.no_grad():
-        model_scene, scene_mask, model_adj, model_target = prep_model_input(
+        model_scene, scene_mask, model_adj, _ = prep_model_input(
             sample_scene, sample_adj, sample_target, config["sos"], config["eos"], config
         )
-        logits = model(model_scene, scene_mask, model_adj)[:, 1:-1]
-        pred_grid = decode_top5(logits)[0].cpu().numpy()  # [future, nodes, xy]
+        out = model(model_scene, scene_mask, model_adj)[:, 1:-1]
+        if out_mode == "grid":
+            # 网格 CE：输出绝对 token
+            pred = decode_positions(out, mode=config.get("decode_mode", "topk5"))[0]
+        elif out_mode == "gmm":
+            delta = gmm_decode_top1(out, n_components=int(config.get("gmm_components", 5)))[0]
+            pred = delta + last_obs
+        else:  # regression / grid_delta：输出位移，加回最后观测
+            pred = out[0] + last_obs
+        pred_np = pred.cpu().numpy()
 
     print(
         f"Sample fingerprint: Scene sum={float(sample_scene.sum()):.3f}, "
@@ -187,8 +196,12 @@ def main() -> None:
 
     hist_grid = sample_scene[0, :, :, :2].cpu().numpy()  # [history, nodes, xy]
     gt_grid = sample_target[0, :, :, :2].cpu().numpy()  # [future, nodes, xy]
-    valid_hist = hist_grid[..., 0] != 0
-    valid_future = gt_grid[..., 0] != 0
+    if coords_are_meters:
+        valid_hist = sample_scene[0, :, :, 7].cpu().numpy() != 0   # Valid 列（真车=1）
+        valid_future = sample_target[0, :, :, 7].cpu().numpy() != 0
+    else:
+        valid_hist = hist_grid[..., 0] != 0
+        valid_future = gt_grid[..., 0] != 0
 
     if args.focus_agent is not None:
         if args.focus_agent < 0 or args.focus_agent >= config["Nnodes"]:
@@ -216,11 +229,15 @@ def main() -> None:
     if not agent_indices:
         raise SystemExit("This sample has no selected agent with both history and future ground truth.")
 
-    metadata = load_metadata(config, args.metadata)
-    to_plot = grid_to_world if metadata else (lambda points, _: points.astype(float))
-    axis_unit = "m" if metadata else "grid units"
-    if not metadata:
-        print("No metric metadata found; plotting discrete grid coordinates (not meters).")
+    metadata = None if coords_are_meters else load_metadata(config, args.metadata)
+    if coords_are_meters:
+        to_plot = lambda points, _: points.astype(float)
+        axis_unit = "m"
+    else:
+        to_plot = grid_to_world if metadata else (lambda points, _: points.astype(float))
+        axis_unit = "m" if metadata else "grid units"
+        if not metadata:
+            print("No metric metadata found; plotting discrete grid coordinates (not meters).")
 
     shown_ade_sum = shown_ade_count = shown_fde_sum = shown_fde_count = 0.0
     fig, ax = plt.subplots(figsize=(9, 8), constrained_layout=True)
@@ -229,7 +246,7 @@ def main() -> None:
         color = colors(order % 10)
         h = hist_grid[:, agent, :]
         gt = gt_grid[:, agent, :]
-        pred = pred_grid[:, agent, :]
+        pred = pred_np[:, agent, :]
         h = np.where(valid_hist[:, agent, None], h, np.nan)
         gt = np.where(valid_future[:, agent, None], gt, np.nan)
         # Predictions exist for the whole future horizon. Keep them visible
@@ -258,27 +275,27 @@ def main() -> None:
         print(
             f"node {agent}: history points={int(valid_hist[:, agent].sum())}, "
             f"valid GT future points={int(valid_future[:, agent].sum())}, "
-            f"predicted future points={len(pred_grid)}, "
+            f"predicted future points={len(pred_np)}, "
             f"history_last_grid={hist_grid[-1, agent].round(2).tolist()}, "
             f"gt_first_grid={gt_grid[0, agent].round(2).tolist()}, "
-            f"pred_first_grid={pred_grid[0, agent].round(2).tolist()}, "
+            f"pred_first={pred_np[0, agent].round(2).tolist()}, "
             f"gt_last_grid={gt_grid[-1, agent].round(2).tolist()}, "
-            f"pred_last_grid={pred_grid[-1, agent].round(2).tolist()}"
+            f"pred_last={pred_np[-1, agent].round(2).tolist()}"
         )
 
         valid = valid_future[:, agent]
         if valid.any():
-            delta_grid = pred_grid[valid, agent] - gt_grid[valid, agent]
+            delta_grid = pred_np[valid, agent] - gt_grid[valid, agent]
             dist_grid = np.sqrt((delta_grid ** 2).sum(axis=-1))
             shown_ade_sum += float(dist_grid.sum())
             shown_ade_count += int(valid.sum())
             if valid_future[-1, agent]:
-                fde_grid = float(np.linalg.norm(pred_grid[-1, agent] - gt_grid[-1, agent]))
+                fde_grid = float(np.linalg.norm(pred_np[-1, agent] - gt_grid[-1, agent]))
                 shown_fde_sum += fde_grid
                 shown_fde_count += 1
 
-            if metadata:
-                pred_agent_m = to_plot(pred_grid[:, agent], metadata)
+            if axis_unit == "m":
+                pred_agent_m = to_plot(pred_np[:, agent], metadata)
                 gt_agent_m = to_plot(gt_grid[:, agent], metadata)
                 dist_m = np.linalg.norm(pred_agent_m[valid] - gt_agent_m[valid], axis=-1)
                 final_text = "not evaluated (GT missing at final horizon)"
@@ -301,7 +318,7 @@ def main() -> None:
     ax.legend(handles=legend_items, loc="best", fontsize=8)
     sample_ade_grid = shown_ade_sum / max(1, shown_ade_count)
     sample_fde_grid = shown_fde_sum / max(1, shown_fde_count)
-    if metadata:
+    if axis_unit == "m":
         # Use the same affine metric map to calculate the displayed-agent summary in meters.
         shown_ade_m_sum = shown_fde_m_sum = 0.0
         shown_ade_m_count = shown_fde_m_count = 0
@@ -309,7 +326,7 @@ def main() -> None:
             valid = valid_future[:, agent]
             if not valid.any():
                 continue
-            pred_m = to_plot(pred_grid[:, agent], metadata)
+            pred_m = to_plot(pred_np[:, agent], metadata)
             gt_m = to_plot(gt_grid[:, agent], metadata)
             d = np.linalg.norm(pred_m[valid] - gt_m[valid], axis=-1)
             shown_ade_m_sum += float(d.sum())

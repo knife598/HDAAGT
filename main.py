@@ -44,6 +44,7 @@ if __name__ == '__main__':
     with  open(args.config ) as file:
         config = yaml.safe_load(file) # 把 config.yaml 中的内容读取为 Python 字典 config
     cwd = os.getcwd() # 获取当前工作目录
+    pickle_dir = config.get('pickle_dir', 'Pickled')  # 每个实验可用不同缓存目录，支持并行跑
     device = torch.device(config['device'] if torch.cuda.is_available() else 'cpu') # 设备设置， config['device'] 原为 'cuda:3' 
     ct = datetime.datetime.now().strftime("%m-%d-%H-%M") # 生成时间戳-Current time, used for saving the log
     savelog(f"Total  # of GPUs {torch.cuda.device_count()}", ct)
@@ -73,8 +74,8 @@ if __name__ == '__main__':
 
     # 构造 SOS / EOS 张量：补齐到 input_size 维
     _n_pad = config["input_size"] - len(config['sos'])
-    config['sos'] = torch.cat((torch.tensor(config['sos']), torch.zeros(_n_pad)), dim=0).repeat(config['Nnodes'], 1).to(device)
-    config['eos'] = torch.cat((torch.tensor(config['eos']), torch.zeros(_n_pad)), dim=0).repeat(config['Nnodes'],1).to(device)
+    config['sos'] = torch.cat((torch.tensor(config['sos'], dtype=torch.float), torch.zeros(_n_pad)), dim=0).repeat(config['Nnodes'], 1).to(device)
+    config['eos'] = torch.cat((torch.tensor(config['eos'], dtype=torch.float), torch.zeros(_n_pad)), dim=0).repeat(config['Nnodes'],1).to(device)
     assert config['sos'].size(-1) == config['input_size'] and config['eos'].size(-1) == config['input_size'], \
         'sos/eos 维度 %d 与 input_size %d 不一致' % (config['sos'].size(-1), config['input_size'])
     savelog(f"sos/eos padded to input_size={config['input_size']} (pad={_n_pad})", ct)
@@ -92,9 +93,9 @@ if __name__ == '__main__':
 
     if not config['generate_data']: # 分支：从硬盘加载已处理的数据
         savelog("Loading data ...", ct)
-        Scenetr.load_class('Pickled', cmnt = 'Train')
-        Scenetst.load_class('Pickled', cmnt = 'Test')
-        Sceneval.load_class('Pickled', cmnt = 'Validation')
+        Scenetr.load_class(pickle_dir, cmnt = 'Train')
+        Scenetst.load_class(pickle_dir, cmnt = 'Test')
+        Sceneval.load_class(pickle_dir, cmnt = 'Validation')
 
     else: # 分支：从 CSV 重新处理数据
         savelog("Loading CSV file ...", ct)
@@ -104,9 +105,9 @@ if __name__ == '__main__':
         print(f"Augmenting the data {config['noise_multiply']} times")
         Scenetr.addnoise(config['noise_multiply'], config['noise_amp'], config['noise_ratio'])
         # addnoise：只在训练集上加噪声，测试集和验证集保持原始数据
-        Scenetr.save_class('Pickled', cmnt = 'Train')
-        Scenetst.save_class('Pickled', cmnt = 'Test')
-        Sceneval.save_class('Pickled', cmnt = 'Validation')
+        Scenetr.save_class(pickle_dir, cmnt = 'Train')
+        Scenetst.save_class(pickle_dir, cmnt = 'Test')
+        Sceneval.save_class(pickle_dir, cmnt = 'Validation')
         # 保存到硬盘，下次运行就可以走分支 A 直接加载
     savelog(f"Train size: {len(Scenetr)}, Test size: {len(Scenetst)}, Validation size: {len(Sceneval)}", ct)
     # 打印数据集大小
@@ -135,15 +136,15 @@ if __name__ == '__main__':
     if config['Train']: # 训练
         savelog(f"The number of learnable parameter is {count_parameters(model=model)} !", ct)
         print(f"Learning rate: {config['learning_rate']}, Hidden size: {config['hidden_size']}, Batch size: {config['batch_size']}")
-        Best_Model, train_loss, trainADE, trainFDE = train_model(model, optimizer, criterion, scheduler, train_loader,test_loader, config)
-        # train_model 来自 train.py-执行训练循环
+        Best_Model, train_loss, trainADE, trainFDE = train_model(model, optimizer, criterion, scheduler, train_loader, val_loader, config)
+        # train_model 来自 train.py：内部按验证集 loss 选最佳模型并 deepcopy
         savelog(f"{log_code} with Avg loss of {train_loss[-1]}, ADE of {trainADE[-1]}, FDE of {trainFDE[-1]}", f"summary {ct}")
-        if train_loss[-1] < float(config.get('save_loss_threshold', 1.5)): # 最终 loss 达标才保存（默认 1.5 = 原版）
-            savelog(f"Saving result of {log_code}", ct)
-            torch.save(Best_Model.state_dict(), os.path.join(cwd,'Pickled', f'best_trained_model{ct}.pth'))
-            torch.save(train_loss, os.path.join(cwd,'Pickled', f'epoch_losses{ct}.pt'))
-        else: # 仅提示日志，不改变其它行为
-            savelog(f"[注意] 最终 loss={train_loss[-1]:.4f} ≥ {float(config.get('save_loss_threshold', 1.5))}，未保存模型", ct)
+        os.makedirs(os.path.join(cwd, pickle_dir), exist_ok=True)
+        torch.save(Best_Model.state_dict(), os.path.join(cwd, pickle_dir, f'best_trained_model{ct}.pth'))
+        torch.save(train_loss, os.path.join(cwd, pickle_dir, f'epoch_losses{ct}.pt'))
+        savelog(f"Saved best model (validation-selected) to {pickle_dir}/best_trained_model{ct}.pth", ct)
+        # 把验证集最优的权重加载回 model，保证后面的最终测试用的是最优模型，而不是最后一个 epoch
+        model.load_state_dict(Best_Model.state_dict())
         savelog(f"Training finished for {ct}!", ct)
 
     if config['Test']: # 测试-If not training, then test the model

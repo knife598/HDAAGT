@@ -1,0 +1,102 @@
+# ============================================================
+# HDAAGT | SinD 米制连续回归基线（smooth-L1 / Huber）
+# 不再使用 1024 类网格：x/y 直接用 Xreal/Yreal（米），输出绝对米坐标
+# 空槽不再用 y==0 判断，改用新增的 Valid 列（0=空槽，1=真车）
+# ============================================================
+
+model_name: "HDAAGT"
+description: "SinD meter regression baseline | smooth-L1 beta=1.0 | 34ch+Valid | seed42"
+verbal: true
+
+detection_path: '/home/ky1/sjkx/data/SinD_4scene_merged.csv'
+Zoneconf_path: 'configs/ZoneConf.yaml'
+generate_data: true
+Load_Model: false
+Load_Model_Path: 'Pickled/best_trained_model.pth'
+Train: true
+Test: true
+Test_during_training: true
+
+# ---------- 输出模式 ----------
+output_mode: 'regression'   # regression = 米制连续回归；grid = 原 1024 类 CE
+target_mode: 'delta'        # 预测相对最后观测帧的位移 Δ（米），场景原点无关、数值更稳
+
+# ---------- 模型结构 ----------
+hidden_size: 128
+num_heads: 4
+Nusers: 48
+Nnodes: 48
+concat: False
+dropout: 0.2
+
+# ---------- 数据列（24 列，与 convert_sind_to_hdaagt.py 的 OUT_HEADERS 一致）----------
+Headers: ['Frame','ID','BBx','BBy','W','L','Cls','Tr1','Tr2','Tr3','Tr4','Zone','Xreal','Yreal','vx','vy','ax','ay','v_lon','v_lat','a_lon','a_lat','yaw_rad','heading_rad']
+# 原始列：Xreal, Yreal, Zone, Tr1..Tr4；Valid 不在 CSV 里，由 Scene_Process 现场生成
+Columns_to_keep: [12,13,11,7,8,9,10]
+aux_columns_to_keep: [14,15,16,17,18,19,20,21,22,23]
+
+trf_embedding_dict_size: [12,9,9,9,9]
+trf_embedding_dim: [48,40,40,40,40]
+pos_embedding_dict_size: [1024,1024]  # regression 下不使用，仅兼容 Encoder_DAAG 读取
+pos_embedding_dim: [128,128]          # 同上
+
+xy_indx: [0,1]             # Columns_to_keep 内：Xreal, Yreal
+Traffic_indx: [2,3,4,5,6]  # Columns_to_keep 内：Zone, Tr1..Tr4
+append_valid: true         # 在 Scene_Process 现场追加一列 Valid（真车=1，补零=0）
+valid_index: 7             # 追加后 raw 块内 Valid 的位置（7 个 CSV 原始列之后）
+empty_index: 7             # create_src_mask 用 Valid 列判断空槽
+# Linear_indx 由 utilz/layout.py 自动覆盖
+Linear_indx: []
+
+sos: [0,0,0,0,0,0,0,0]
+eos: [0,0,0,0,0,0,0,0]
+NZones: 10
+NTrfL: 4
+
+# ---------- 米制归一化（模型内部把 x/y 压到 O(1)，输出仍是绝对米）----------
+centre: [-8.4315, -3.2266]
+coord_scale: [82.1512, 95.5022]  # 米，半程尺度，把坐标压到约 [-1,1]
+vel_scale: 2.0             # m/frame，派生特征 dx/dy 的归一化量纲
+adj_scale: 10.0            # 米，邻接矩阵距离归一化量纲
+
+# ---------- 时序窗口 ----------
+sl: 30
+future: 30
+sw: 4
+sn: 10
+Centre: [512,512]          # 兼容旧字段，米制下不再使用
+dwn_smple: 2
+
+# ---------- 数据增强（米制连续噪声）----------
+noise_multiply: 5
+noise_amp: 0.5             # 米，x/y 高斯噪声标准差
+noise_ratio: 0.5
+
+# ---------- 训练 ----------
+learning_rate: !!float 8e-4
+schd_stepzise: 12
+gamma: 0.2
+epochs: 64
+patience_limit: 8
+clip: 1.0
+batch_size: 128
+device: 'cuda:0'
+seed: 42
+train_ratio: 0.8
+val_ratio: 0.1
+test_ratio: 0.1
+
+# ---------- 特征开关 ----------
+use_kinematics: true
+use_road_state: false
+use_official_kinematics: true
+stop_speed_px: 0.5
+near_radius_px: 100.0
+
+# ---------- 损失（smooth-L1 基线）----------
+loss_type: 'smooth_l1'
+mask_empty_in_loss: true
+smooth_l1_beta: 1.0        # 米，误差 <1m 平方惩罚，>1m 线性惩罚
+
+# ---------- 其他 ----------
+save_loss_threshold: 3.0
