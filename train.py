@@ -1,106 +1,168 @@
-"""
-train.py —— 训练循环（训练相关的代码都在这里）
+"""Training loop for masked, continuous-coordinate trajectory regression."""
+import copy
+import math
 
-    train_model(...)   完整的训练流程：前向 → 损失 → 反传 → 更新参数 → 记录 → 早停
-
-配套文件：
-    test.py         测试/评估循环  test_model(...)
-    utilz/prep.py       两者共用的输入预处理  prep_model_input(...)
-
-拆分理由：训练需要反传与优化器，评估只需 no_grad 前向并计时，两者生命周期不同；
-分开后各自依赖更清楚，main.py 按需导入。
-"""
 import torch
+from utilz.startup import startup_loss, startup_targets
 
-from utilz.utils import Find_topk_selected_words, savelog
-from utilz.losses import compute_loss          # 损失统一出口（CE 或 CE+λ·L1）
-from utilz.prep import prep_model_input        # 输入预处理（test.py 也用同一个）
-from test import test_model                # 训练中每 5 轮要调用一次评估
+from test import evaluate_loader
+from utilz.decode import trajectory_metric_sums
+from utilz.losses import aggregate_loss, compute_loss
+from utilz.prep import prep_model_input
+from utilz.utils import savelog
 
 
-def train_model(model, optimizer, criterion, scheduler, train_loader, test_loader, config):
-    print("Training the model ...")
-    patience_limit = config['patience_limit']
-    sos = config['sos']
-    eos = config['eos']
-    # 读取配置
+def log_saved_training_history(path, checkpoint, log_id):
+    history = checkpoint.get('history') or {}
+    metrics = (
+        ('train_loss', 'train loss', ''),
+        ('train_ade', 'train ADE', ' m'),
+        ('train_fde', 'train FDE', ' m'),
+        ('val_loss', 'val loss', ''),
+        ('val_ade', 'val ADE', ' m'),
+        ('val_fde', 'val FDE', ' m'),
+        ('train_startup_loss', 'train startup CE', ''),
+        ('val_startup_loss', 'val startup CE', ''),
+    )
+    values_by_metric = [(label, unit, history.get(key, ())) for key, label, unit in metrics]
+    epoch_count = max(len(values) for _, _, values in values_by_metric)
+    if epoch_count == 0:
+        savelog(f'No per-epoch training history stored in {path}', log_id)
+        return
+    best_epoch = history.get('best_epoch')
+    title = f'Saved training history for {path} ({epoch_count} completed epochs)'
+    if best_epoch is not None:
+        title += f', selected epoch {best_epoch}'
+    lines = [title]
+    for index in range(epoch_count):
+        fields = [f'{label} {values[index]:.4f}{unit}'
+                  for label, unit, values in values_by_metric
+                  if index < len(values) and math.isfinite(values[index])]
+        if index + 1 == best_epoch:
+            fields.append('selected checkpoint')
+        lines.append(f'Epoch [{index + 1}/{epoch_count}]  ' + ' | '.join(fields))
+    savelog('\n'.join(lines), log_id)
 
-    train_loss, prev_average_loss, patience= [],  10000000.0, 0
-    trainFDE, trainADE = [], []
-    Best_Model = []
-    # 初始化记录变量
 
-    for epoch in range(config['epochs']): # 外层循环，总共训练 config['epochs'] 轮
-        model.train() # 切换训练模式
-        epoch_losses, epoch_ADE, epoch_FDE = [], [], [] # 初始化本轮记录
-        epoch_ce, epoch_l1 = [], [] # 【方案二】分类项与距离项分开记录（只在 λ>0 时填充）
-        for Scene, Target, Adj_Mat_Scene in train_loader: # Scene & Taget => [B, SL0, Nnodes, Features], Adj_Mat_Scene => [B, SL, Nnodes, Nnodes]
-        # 每次从 train_loader 中取出一个 batch 的训练数据
+def train_model(model, optimizer, criterion, scheduler,
+                train_loader, val_loader, config):
+    if len(train_loader) == 0 or len(val_loader) == 0:
+        raise ValueError('training and validation splits must both contain samples')
 
+    train_loss, train_ade, train_fde = [], [], []
+    train_startup_loss = []
+    val_loss, val_ade, val_fde = [], [], []
+    val_startup_loss = []
+    best_val_loss = float('inf')
+    best_state = None
+    patience = 0
+    patience_limit = int(config['patience_limit'])
+
+    for epoch in range(int(config['epochs'])):
+        model.train()
+        loss_sum = 0.0
+        coord_count = 0
+        ade_sum = 0.0
+        ade_count = 0
+        fde_sum = 0.0
+        fde_count = 0
+        startup_loss_sum = 0.0
+        startup_count = 0
+
+        for Scene, Target, Adj, input_valid, target_valid in train_loader:
             Scene = Scene.to(config['device'])
             Target = Target.to(config['device'])
-            Adj_Mat_Scene = Adj_Mat_Scene.to(config['device'])
+            Adj = Adj.to(config['device'])
+            input_valid = input_valid.to(config['device'])
+            target_valid = target_valid.to(config['device'])
+            Scene, Scene_mask, Adj, target_xy, target_valid = prep_model_input(
+                Scene, Adj, Target, input_valid, target_valid, config)
 
-            optimizer.zero_grad() # 梯度清零
-            Scene, Scene_mask, Adj_Mat, Target = prep_model_input(Scene, Adj_Mat_Scene,Target, sos, eos, config)
-            # prep_model_input调用自下方函数，数据输入预处理
-            outputs = model(Scene, Scene_mask, Adj_Mat)
+            optimizer.zero_grad(set_to_none=True)
+            if config.get('startup_prediction'):
+                predictions, startup_logits = model(
+                    Scene, Scene_mask, Adj, input_valid, return_startup=True)
+                startup_label, startup_valid = startup_targets(
+                    Scene, target_xy, input_valid, target_valid, config)
+                activation_loss = startup_loss(
+                    startup_logits, startup_label, startup_valid,
+                    float(config['startup_no_event_weight']))
+                loss = (compute_loss(predictions, target_xy, target_valid, config, criterion)
+                        + float(config['startup_loss_weight']) * activation_loss)
+                startup_count += int(startup_valid.sum().item())
+                startup_loss_sum += float(activation_loss.detach()) * int(startup_valid.sum().item())
+            else:
+                predictions = model(Scene, Scene_mask, Adj, input_valid)
+                loss = compute_loss(predictions, target_xy, target_valid, config, criterion)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(config['clip']), error_if_nonfinite=True)
+            optimizer.step()
 
-            # 损失统一出口（utilz/losses.py）：
-            #   loss_type='ce'    → 纯交叉熵（mask_empty_in_loss 决定是否忽略空槽）
-            #   loss_type='ce_l1' → CE + λ·L1(期望位置, 真值)/scale
-            loss, _ce, _l1 = compute_loss(outputs, Target, config, criterion)
-            if _ce is not None:
-                epoch_ce.append(float(_ce))
-                epoch_l1.append(float(_l1))
-            loss.backward() # 求偏导数 把梯度写进param.grad 
-            # PyTorch 从 loss 开始，沿着计算图反向传播，计算每个可训练参数的梯度（存到参数的 .grad 属性中）
-
-            torch.nn.utils.clip_grad_norm_(model.parameters(), config['clip'])
-            # 梯度裁剪，防止梯度爆炸
-            optimizer.step() # 参数更新 param = param - lr * param.grad 
-
-            # 计算 ADE/FDE（不计算梯度）
+            this_count = int(target_valid.sum().item()) * 2
+            loss_sum += float(loss.detach()) * this_count
+            coord_count += this_count
             with torch.no_grad():
-                _, ADE, FDE = Find_topk_selected_words(outputs[:,1:-1], Target[:,1:-1],
-                                                       mode=config.get('decode_mode')) # sos/eos 帧不参与指标
-            epoch_losses.append(loss.item()) # 记录本 batch 的损失
-            epoch_ADE.append(ADE) # 记录本 batch 的 ADE
-            epoch_FDE.append(FDE) # 记录本 batch 的 FDE
+                sums = trajectory_metric_sums(predictions, target_xy, target_valid)
+            ade_sum += float(sums[0])
+            ade_count += int(sums[1])
+            fde_sum += float(sums[2])
+            fde_count += int(sums[3])
 
-        trainADE.append(sum(epoch_ADE)/ len(train_loader))
-        trainFDE.append(sum(epoch_FDE)/ len(train_loader))
-        train_loss.append(sum(epoch_losses) / len(train_loader))
-        # 平均值：batch 的损失、ADE、FDE，存入 train_loss、trainADE、trainFDE
-        
-        scheduler.step()# 学习率调度器更新学习率
-        
-        
+        if coord_count == 0:
+            raise ValueError('training split has no valid future coordinates')
+        train_ade.append(ade_sum / max(ade_count, 1))
+        train_fde.append(fde_sum / fde_count if fde_count else float('nan'))
+        train_startup_loss.append(
+            startup_loss_sum / startup_count if startup_count else float('nan'))
+        train_loss.append(aggregate_loss(criterion, loss_sum / coord_count,
+                                         train_ade[-1], train_fde[-1], fde_count))
 
-        log = f"Epoch [{epoch+1}/{config['epochs']}], Loss: {train_loss[-1]:.2f}, ADE: {trainADE[-1]:.3f}, FDE: {trainFDE[-1]:.2f}"
-        if epoch_ce: # 【方案二】把分类项与距离项分开打出来，便于判断 λ 是否压过头
-            log += f", CE: {sum(epoch_ce)/len(epoch_ce):.3f}, 期望偏差: {sum(epoch_l1)/len(epoch_l1):.1f}px"
-        savelog(log, config['ct'])
-        # Saving the best model to the file 日志记录
-        
-        if train_loss[-1] < prev_average_loss: # checkpoint update
-            prev_average_loss = train_loss[-1]  # Update previous average loss
+        validation = evaluate_loader(model, val_loader, config, criterion=criterion)
+        val_loss.append(validation['loss'])
+        val_ade.append(validation['ade'])
+        val_fde.append(validation['fde'])
+        val_startup_loss.append(validation.get('startup_loss', float('nan')))
+        if scheduler is not None:
+            scheduler.step()
+
+        message = (
+            'Epoch [%d/%d], train loss %.4f, train ADE %.3f m, train FDE %.3f m, '
+            'val loss %.4f, val ADE %.3f m, val FDE %.3f m'
+            % (epoch + 1, int(config['epochs']), train_loss[-1], train_ade[-1],
+               train_fde[-1], val_loss[-1], val_ade[-1], val_fde[-1]))
+        if config.get('startup_prediction'):
+            message += ', train startup CE %.4f, val startup CE %.4f' % (
+                train_startup_loss[-1], val_startup_loss[-1])
+        savelog(message, config['ct'])
+
+        if val_loss[-1] < best_val_loss:
+            best_val_loss = val_loss[-1]
+            best_state = copy.deepcopy(model.state_dict())
+            best_epoch = epoch
             patience = 0
-            Best_Model = model
-        elif patience > patience_limit:
-                savelog(f"early stopping, Patience lvl1 , lvl2 {patience}", config['ct'])
+        else:
+            patience += 1
+            if patience >= patience_limit:
+                savelog('Early stopping after %d validation checks' % patience,
+                        config['ct'])
                 break
-        patience += 1
-        # 早停机制 本轮损失 < 历史最低损失->更新历史最低损失，patience=0；否则，patience+1，若patience>patience_limit，则早停
 
-        if config['Test_during_training'] and epoch % 5 == 3: # 训练中测试（可选）-每 5 轮（第 3, 8, 13, 18, ... 轮）在测试集上评估一次
-            _, ADE, FDE = test_model(model, test_loader, config)
-            savelog(f"During Training, Test ADE: {ADE :.2f}, FDE: {FDE :.2f}", config['ct'])
-            model.train() # 切换回训练模式
-            # print(f"Allocated memory: {torch.cuda.memory_allocated() / 1024**2:.5f} MB")
-            # print(f"Reserved memory:  {torch.cuda.memory_reserved() / 1024**2:.5f} MB")
-    return Best_Model, train_loss, trainADE, trainFDE
+    if best_state is None:
+        raise RuntimeError('training did not produce a validation checkpoint')
+    model.load_state_dict(best_state)
+    return {
+        'train_loss': train_loss,
+        'train_ade': train_ade,
+        'train_fde': train_fde,
+        'val_loss': val_loss,
+        'val_ade': val_ade,
+        'val_fde': val_fde,
+        'best_epoch': best_epoch + 1,
+        'best_val_loss': best_val_loss,
+        'best_val_ade': val_ade[best_epoch],
+        'best_val_fde': val_fde[best_epoch],
+        'train_startup_loss': train_startup_loss,
+        'val_startup_loss': val_startup_loss,
+    }
 
 
-if __name__ == "__main__":
-    print("Yohoooo, Ran a Wrong Script!")

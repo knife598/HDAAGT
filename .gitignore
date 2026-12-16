@@ -6,17 +6,17 @@ Other/
 outputs/
 logs/
 data/
+
+Pickled*/
+__pycache__/
+models/__pycache__/
+utils/__pycache__/
 # Add new files to the .gitignore file on main
 *.pt
 *.pth
 *.pkl
 *.log
 *.json
-
-Notes.md
-data/ModifiedData.csv
-test.py
-test_all.py
 
 codex_readme/
 .txt

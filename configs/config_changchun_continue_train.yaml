@@ -1,0 +1,72 @@
+detection_path: 'data/changchun_signals_with_first_car.csv'
+csv_columns:
+  Tr1: null
+  Tr2: null
+  Tr3: '1'
+  Tr4: '2'
+  Lane: 'Lane'
+  FirstCar: '首车'
+signal_by_zone: {3: 1, 7: 1, 5: 2, 9: 2}
+
+lane_feature: true
+graph_attention: true
+startup_prediction: true
+startup_no_event_weight: 0.1
+signal_phase_only: true
+startup_loss_weight: 0.1
+startup_stop_speed_mps: 0.5
+startup_move_speed_mps: 0.8
+queue_wait_distance_m: 60.0
+queue_edge_gap_m: 20.0
+queue_geometry:
+  3: [-31.979, 14.2601, -0.046843, 0.998902]
+  7: [-10.3017, -20.1024, 0.051057, -0.998696]
+  5: [-3.88, 7.1375, 0.99889, 0.047094]
+  9: [-39.2332, -13.3849, -0.999122, -0.041886]
+
+generate_data: true
+cache_dir: 'Pickled/ChangchunQueueCausalFeatures'
+best_model_path: 'Pickled/ChangchunFirstCarContinued/best_motion.pth'
+Load_Model: true
+Load_Model_Path: 'Pickled/ChangchunFirstCar/best_motion.pth'
+Train: true
+Test: false
+
+prediction_mode: motion_aligned
+split_mode: chronological_disjoint
+agent_type_vocab_size: 8
+hidden_size: 192
+num_heads: 4
+Nnodes: 64
+dropout: 0.2
+xy_indx: [0, 1]
+Traffic_indx: [2, 3, 4, 5, 6]
+trf_embedding_dict_size: [12, 9, 9, 9, 9]
+trf_embedding_dim: [48, 40, 40, 40, 40]
+
+coordinate_origin_m: [0.0, 0.0]
+coordinate_scale_m: 50.0
+adjacency_scale_m: 20.0
+frame_rate_hz: 9.99
+sl: 30
+future: 30
+sw: 4
+sn: 10
+dwn_smple: 1
+train_ratio: 0.70
+val_ratio: 0.15
+
+learning_rate: 0.0001
+schd_stepzise: 20
+gamma: 0.5
+epochs: 50
+patience_limit: 10
+clip: 0.25
+batch_size: 16
+device: 'cuda:0'
+seed: 42
+split_seed: 42
+smooth_l1_beta_m: 1.0
+fde_loss_weight: 0.5
+use_kinematics: true
+use_road_state: false
