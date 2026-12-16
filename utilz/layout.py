@@ -8,7 +8,7 @@ utilz/layout.py —— 通道布局账本（谁占几号通道、input_size 是�
     Slide_()           自己跟自己比一下通道数                 （事后自检）
 
 改造后只有 features.REGISTRY 一个事实来源，本文件负责把它翻译成需要的东西：
-    input_size   = NFeatures + Σ(启用组的通道数)
+    input_size（输入通道数） = NFeatures（基础通道数） + Σ(启用组的通道数)
     Linear_indx  = [NFeatures, input_size)                   连续分支读全部派生通道
     Traffic_indx = config 里那一行（Zone + 4 路灯，共 5 个嵌入表）
 调用方式：main.py 加载 config 之后立刻 resolve(config)，之后所有地方都读 config。
@@ -20,7 +20,7 @@ class Layout(object):
     """一次实验的通道布局快照。"""
 
     def __init__(self, n_raw, groups, counts, xy_indx, traffic_indx):
-        self.n_raw = n_raw              # 原始列数（Columns_to_keep 的长度）
+        self.n_raw = n_raw              # 映射后的基础通道数
         self.groups = groups            # 启用的特征组，按拼接顺序
         self.counts = counts            # 每组占几个通道
         self.n_derived = sum(counts.values())
@@ -74,7 +74,7 @@ def validate(config, actual_channels):
         raise ValueError(
             "特征通道数不一致：实际产出 %d，账本 input_size=%d。\n"
             "  %s\n"
-            "常见原因：① config 的 Columns_to_keep 与 NFeatures 不符；"
+            "常见原因：① CSV 映射后的基础字段与 NFeatures（基础通道数）不符；"
             "② ExtractFeatures 里手工 cat 了未注册的通道；"
             "③ 开了 use_xxx 但没在 features.REGISTRY 登记通道数。"
             % (actual_channels, lay.input_size, lay.summary()))
