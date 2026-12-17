@@ -1,254 +1,212 @@
-"""
-utilz/features.py —— 特征工程的唯一出口（注册表 + 按注册顺序拼接）
-
-设计约定
---------
-1. 通道 0/1 = x/y（由 Columns_to_keep 决定），通道 2..6 = Zone + 4 路灯。
-2. 每个 build_xxx(c, cfg) 返回 (T, N, n) 的新通道，n 必须与 REGISTRY 里登记的一致。
-3. 所有新特征必须：因果（不用预测期）、量级 O(1)、空槽（y==0）置零。
-4. 加一组新特征 = 写一个 build_xxx + REGISTRY 加一行 + config 加一个 use_xxx 开关。
-   模型、main.py、train_test.py 都不需要动（input_size / Linear_indx 由 layout.py 数出来）。
-
-通道编号（启用 road_state 时）
------------------------------
-0..6   原始 7 列（x, y, Zone, Tr1..Tr4）
-7..13  base：dx, dy, xc, yc, Rc, xc², yc²（已移除伪朝向 atan2(xc,yc)）
-14..20 kinematics：ax, ay, vx3, vy3, turn_sin, turn_cos, dspeed
-21..28 road_state：occ, zone_cnt, zone_stop, zone_speed, near_cnt, age, is_new, frame_frac
-"""
+"""Continuous, meter-based feature construction for the HDAAGT input."""
 import torch
 
 
-# ----------------------------------------------------------------------------
-# 公共中间量：只算一次，三组特征共用（与旧版 ExtractFeatures 里的局部变量完全一致）
-# ----------------------------------------------------------------------------
-def _common(fs, cfg):
-    i0, i1 = cfg['xy_indx'][0], cfg['xy_indx'][1]
-    x = fs[:, :, i0].unsqueeze(2)
-    y = fs[:, :, i1].unsqueeze(2)
-    dx = torch.diff(x, n=1, append=x[-1:, :], dim=0)   # 与旧版一致（前向差分）
-    dy = torch.diff(y, n=1, append=y[-1:, :], dim=0)
-    if cfg.get('output_mode') in ('regression', 'gmm'):
-        # 米制下 (0,0) 是合法坐标，空槽必须用显式 Valid 列判断
-        flg = (fs[:, :, cfg['valid_index']] != 0).unsqueeze(2)
-    else:
-        flg = y != 0                                   # 空位标记（BBy 为 0）
-    return dict(fs=fs, x=x, y=y, dx=dx, dy=dy, flg=flg)
+def select_history_agents(valid_mask, stride, max_nodes):
+    """Rank eligible history slots without consulting any future observations."""
+    sampled_valid = valid_mask[stride - 1::stride]
+    counts = sampled_valid.sum(dim=0)
+    eligible = counts >= max(1, sampled_valid.size(0) // 2)
+    candidates = torch.where(eligible)[0]
+    order = torch.argsort(counts[candidates], descending=True, stable=True)
+    return candidates[order[:max_nodes]]
 
 
-# ----------------------------------------------------------------------------
-# 组 1：base —— 7 个坐标派生特征（已删除伪朝向 heading，真航向由 official_kinematics 提供）
-# ----------------------------------------------------------------------------
+def distance_adjacency(scene, valid, config):
+    """Build proximity weights from the same observed coordinates as the model."""
+    scale_m = float(config['adjacency_scale_m'])
+    if scale_m <= 0:
+        raise ValueError('adjacency_scale_m must be positive')
+    xy = scene[..., config['xy_indx']].float()
+    distance_m = torch.cdist(xy, xy)
+    active = valid & (scene[..., 2] != 100) & (scene[..., 2] != 200)
+    pairs = active.unsqueeze(-1) & active.unsqueeze(-2)
+    return torch.exp(-distance_m / scale_m) * pairs.to(distance_m.dtype)
+
+
+def _common(fs, valid_mask, cfg):
+    i0, i1 = cfg['xy_indx']
+    x = fs[:, :, i0:i0 + 1]
+    y = fs[:, :, i1:i1 + 1]
+    valid = valid_mask.to(dtype=torch.bool)
+    if valid.dim() == 3:
+        valid = valid.squeeze(-1)
+    if valid.shape != fs.shape[:2]:
+        raise ValueError('valid_mask must have shape (T, N) or (T, N, 1)')
+
+    # Backward differences keep every derived history feature causal.
+    dx = torch.zeros_like(x)
+    dy = torch.zeros_like(y)
+    if fs.size(0) > 1:
+        pair_valid = (valid[1:] & valid[:-1]).unsqueeze(-1)
+        dx[1:] = (x[1:] - x[:-1]) * pair_valid
+        dy[1:] = (y[1:] - y[:-1]) * pair_valid
+
+    fps = float(cfg['frame_rate_hz'])
+    if fps <= 0:
+        raise ValueError("config['frame_rate_hz'] must be positive")
+    dt = 1.0 / fps
+    vx = dx / dt
+    vy = dy / dt
+
+    origin = cfg['coordinate_origin_m']
+    scale = float(cfg['coordinate_scale_m'])
+    if scale <= 0:
+        raise ValueError("config['coordinate_scale_m'] must be positive")
+    flg = valid.unsqueeze(-1).to(fs.dtype)
+    xc = ((x - float(origin[0])) / scale) * flg
+    yc = ((y - float(origin[1])) / scale) * flg
+    return dict(fs=fs, x=x, y=y, dx=dx, dy=dy, vx=vx, vy=vy,
+                valid=valid, flg=flg, dt=dt, xc=xc, yc=yc)
+
+
 def build_base(c, cfg):
-    x, y, flg = c['x'], c['y'], c['flg']
-    if cfg.get('output_mode') in ('regression', 'gmm'):
-        cx, cy = float(cfg['centre'][0]), float(cfg['centre'][1])
-        sx, sy = float(cfg['coord_scale'][0]), float(cfg['coord_scale'][1])
-        vs = float(cfg.get('vel_scale', 2.0))
-        xc = ((x - cx) / sx) * flg      # 归一化 x 坐标（约 [-1,1]）
-        yc = ((y - cy) / sy) * flg
-        xc2 = xc ** 2
-        yc2 = yc ** 2
-        Rc = torch.sqrt(xc ** 2 + yc ** 2) * flg
-        dxn = c['dx'] / vs * flg        # m/frame 归一化到 O(1)
-        dyn = c['dy'] / vs * flg
-        return torch.cat((dxn, dyn, xc, yc, Rc, xc2, yc2), dim=2)
-    centre_x, centre_y = cfg['Centre'][0], cfg['Centre'][1]
-    xc = ((x - centre_x) / centre_x) * flg      # 归一化 x 坐标
-    yc = ((y - centre_y) / centre_y) * flg      # 归一化 y 坐标
-    xc2 = xc ** 2
-    yc2 = yc ** 2
-    Rc = torch.sqrt(xc ** 2 + yc ** 2) * flg
-    return torch.cat((c['dx'], c['dy'], xc, yc, Rc, xc2, yc2), dim=2)
+    xc, yc, flg = c['xc'], c['yc'], c['flg']
+    radius = torch.sqrt(xc ** 2 + yc ** 2) * flg
+    bearing = torch.atan2(xc, yc) * flg
+    return torch.cat((c['dx'], c['dy'], bearing, xc, yc, radius,
+                      xc ** 2, yc ** 2), dim=2)
 
 
-# ----------------------------------------------------------------------------
-# 组 2：kinematics —— 7 个运动学特征（原版逻辑，逐位搬过来）
-#   ax/ay 单帧加速度、vx3/vy3 三帧平均速度、turn_sin/turn_cos 转向率、dspeed 速度变化
-# ----------------------------------------------------------------------------
 def build_kinematics(c, cfg):
-    x, y, dx, dy, flg = c['x'], c['y'], c['dx'], c['dy'], c['flg']
-    eps = 1e-6
-    # (1) 单帧加速度 = 速度的差分
-    ax = torch.zeros_like(dx)
-    ay = torch.zeros_like(dy)
-    ax[1:] = dx[1:] - dx[:-1]
-    ay[1:] = dy[1:] - dy[:-1]
-    ax = ax * flg
-    ay = ay * flg
-    # (2) k=3 帧平均速度（历史不足则填 0）
+    dx, dy, vx, vy, valid, flg = (
+        c['dx'], c['dy'], c['vx'], c['vy'], c['valid'], c['flg'])
+    ax = torch.zeros_like(vx)
+    ay = torch.zeros_like(vy)
+    if vx.size(0) > 2:
+        triple_valid = (valid[2:] & valid[1:-1] & valid[:-2]).unsqueeze(-1)
+        ax[2:] = ((vx[2:] - vx[1:-1]) / c['dt']) * triple_valid
+        ay[2:] = ((vy[2:] - vy[1:-1]) / c['dt']) * triple_valid
+
     k3 = 3
-    x3 = torch.zeros_like(x)
-    y3 = torch.zeros_like(y)
-    ok3 = torch.zeros_like(x)
-    if k3 < x.shape[0]:
-        x3[k3:] = x[:-k3]
-        y3[k3:] = y[:-k3]
-        ok3[k3:] = 1.0
-    vx3 = (x - x3) / k3 * ok3 * flg
-    vy3 = (y - y3) / k3 * ok3 * flg
-    # (3) 转向率：当前速度方向 vs 3 帧前速度方向
+    vx3 = torch.zeros_like(vx)
+    vy3 = torch.zeros_like(vy)
+    ok3 = torch.zeros_like(valid)
+    if k3 < vx.size(0):
+        ok3[k3:] = (valid[k3:] & valid[k3 - 1:-1]
+                    & valid[k3 - 2:-2] & valid[:-k3])
+        vx3[k3:] = ((c['x'][k3:] - c['x'][:-k3])
+                    / (k3 * c['dt'])) * ok3[k3:].unsqueeze(-1)
+        vy3[k3:] = ((c['y'][k3:] - c['y'][:-k3])
+                    / (k3 * c['dt'])) * ok3[k3:].unsqueeze(-1)
+
     px = torch.zeros_like(dx)
     py = torch.zeros_like(dy)
-    if k3 < dx.shape[0]:
+    if k3 < dx.size(0):
         px[k3:] = dx[:-k3]
         py[k3:] = dy[:-k3]
+    comparable = torch.zeros_like(valid)
+    if k3 + 1 < dx.size(0):
+        comparable[k3 + 1:] = (valid[k3 + 1:] & valid[k3:-1]
+                              & valid[1:-k3] & valid[:-k3 - 1])
+    comparison_mask = comparable.unsqueeze(-1).to(dx.dtype)
     cross = dx * py - dy * px
     dot = dx * px + dy * py
-    nrm = torch.sqrt(cross ** 2 + dot ** 2) + eps
-    turn_sin = cross / nrm * flg
-    turn_cos = dot / nrm * flg
-    # (4) 速度大小变化，归一化到 [-1, 1]
-    s_now = torch.sqrt(dx ** 2 + dy ** 2)
-    s_past = torch.sqrt(px ** 2 + py ** 2)
-    dspeed = (s_now - s_past) / (s_now + s_past + eps) * flg
+    nrm = torch.sqrt(cross ** 2 + dot ** 2) + 1e-6
+    turn_sin = cross / nrm * comparison_mask
+    turn_cos = dot / nrm * comparison_mask
+
+    speed_now = torch.sqrt(dx ** 2 + dy ** 2)
+    speed_past = torch.sqrt(px ** 2 + py ** 2)
+    dspeed = ((speed_now - speed_past)
+              / (speed_now + speed_past + 1e-6)) * comparison_mask
     return torch.cat((ax, ay, vx3, vy3, turn_sin, turn_cos, dspeed), dim=2)
 
 
-# ----------------------------------------------------------------------------
-# 组 3：road_state —— 8 个道路/场景状态特征（本次新增）
-#   都是"场景级聚合"，无法从单车特征推出来（这是它与 E2 灯语义的本质区别）
-# ----------------------------------------------------------------------------
 def build_road_state(c, cfg):
-    fs, flg = c['fs'], c['flg']
-    T, N = fs.shape[0], fs.shape[1]
-    dt = fs.dtype
-    dev = fs.device
-
+    fs, flg, valid = c['fs'], c['flg'], c['valid']
+    t, n = fs.shape[:2]
     nz = int(cfg.get('NZones', 10))
-    stop_px = float(cfg.get('stop_speed_px', 0.5))
-    near_px = float(cfg.get('near_radius_px', 100.0))
+    device, dtype = fs.device, fs.dtype
 
-    occ2 = (flg > 0).to(dt).squeeze(-1)                  # (T,N) 0/1
-    z = fs[:, :, 2].long().clamp(0, nz - 1)              # (T,N) Zone 索引
-
-    # --- (1) occ -------------------------------------------------------------
-    occ = occ2.unsqueeze(-1)                             # (T,N,1)
-
-    # --- (2)(3)(4) 同 zone 聚合：车辆数 / 停驶数 / 平均速度 ---------------------
-    p = torch.cat((c['x'], c['y']), dim=2)               # (T,N,2)
-    speed2 = torch.sqrt(c['dx'] ** 2 + c['dy'] ** 2).squeeze(-1) * occ2   # (T,N) px/frame
-    stop2 = ((speed2 < stop_px) & (occ2 > 0)).to(dt)     # (T,N)
+    occ2 = valid.to(dtype)
+    zone = fs[:, :, 2].long().clamp(0, nz - 1)
+    occ = occ2.unsqueeze(-1)
+    position = torch.cat((c['x'], c['y']), dim=2)
+    speed_valid = torch.zeros_like(valid)
+    speed_valid[1:] = valid[1:] & valid[:-1]
+    speed = torch.sqrt(c['vx'] ** 2 + c['vy'] ** 2).squeeze(-1)
+    speed = speed * speed_valid.to(dtype)
+    stop = ((speed < float(cfg.get('stop_speed_mps', 0.5))) & speed_valid).to(dtype)
 
     def zone_scatter(src):
-        acc = torch.zeros(T, nz, dtype=dt, device=dev)
-        acc.scatter_add_(1, z, src)
-        return acc
+        result = torch.zeros(t, nz, dtype=dtype, device=device)
+        result.scatter_add_(1, zone, src)
+        return result
 
-    cnt = zone_scatter(occ2)                             # (T,nz)
-    nstop = zone_scatter(stop2)
-    ssum = zone_scatter(speed2)
+    count = zone_scatter(occ2)
+    stopped = zone_scatter(stop)
+    speed_sum = zone_scatter(speed)
+    speed_count = zone_scatter(speed_valid.to(dtype))
+    count_slot = torch.gather(count, 1, zone).unsqueeze(-1)
+    stop_slot = torch.gather(stopped, 1, zone).unsqueeze(-1)
+    speed_slot = torch.gather(speed_sum, 1, zone).unsqueeze(-1)
+    speed_count_slot = torch.gather(speed_count, 1, zone).unsqueeze(-1)
+    zone_count = count_slot / float(cfg.get('zone_count_scale', 10.0)) * occ
+    zone_stop = stop_slot / float(cfg.get('zone_count_scale', 10.0)) * occ
+    zone_speed = (speed_slot / speed_count_slot.clamp(min=1.0)
+                  / float(cfg.get('zone_speed_scale_mps', 5.0))) * occ
 
-    cnt_slot = torch.gather(cnt, 1, z).unsqueeze(-1)     # (T,N,1)
-    nstop_slot = torch.gather(nstop, 1, z).unsqueeze(-1)
-    ssum_slot = torch.gather(ssum, 1, z).unsqueeze(-1)
-    zone_cnt = cnt_slot / 10.0 * occ
-    zone_stop = nstop_slot / 10.0 * occ
-    zone_speed = (ssum_slot / cnt_slot.clamp(min=1.0)) / 10.0 * occ
+    distances = torch.cdist(position, position)
+    near = (distances <= float(cfg.get('near_radius_m', 20.0)))
+    near &= valid.unsqueeze(-1) & valid.unsqueeze(-2)
+    near_count = (near.sum(-1).to(dtype) - occ2).clamp(min=0.0).unsqueeze(-1)
+    near_count = near_count / float(cfg.get('near_count_scale', 10.0)) * occ
 
-    # --- (5) 局部拥挤：半径 near_px 内的车辆数 --------------------------------
-    d = torch.cdist(p, p)                                # (T,N,N)
-    near_mask = (d <= near_px) & (occ2.unsqueeze(-1) * occ2.unsqueeze(-2) > 0)
-    near_cnt = (near_mask.sum(-1).to(dt) - 1.0).clamp(min=0.0).unsqueeze(-1)
-    near_cnt = near_cnt / 10.0 * occ
+    frame = torch.arange(t, dtype=dtype, device=device).view(t, 1)
+    last_empty = torch.where(~valid, frame.expand(t, n), -torch.ones(t, n, dtype=dtype, device=device))
+    last_empty = torch.cummax(last_empty, dim=0)[0]
+    age_s = torch.where(valid, frame.expand(t, n) - last_empty,
+                        torch.zeros(t, n, dtype=dtype, device=device)) * c['dt']
+    age = (age_s / float(cfg.get('age_scale_s', 3.0))).unsqueeze(-1) * occ
 
-    # --- (6) age：该槽连续被占用的帧数（累计重置，严格因果） -------------------
-    idx = torch.arange(T, dtype=dt, device=dev).view(T, 1)
-    last_zero = torch.where(occ2 < 0.5, idx.expand(T, N), torch.zeros(T, N, dtype=dt, device=dev))
-    last_zero = torch.cummax(last_zero, dim=0)[0]
-    age = torch.where(occ2 > 0.5, idx.expand(T, N) - last_zero + 1.0,
-                      torch.zeros(T, N, dtype=dt, device=dev))
-    age = (age / 30.0).unsqueeze(-1) * occ
-
-    # --- (7) is_new：本帧刚出现 -------------------------------------------------
-    prev = torch.cat((torch.zeros(1, N, dtype=dt, device=dev), occ2[:-1]), dim=0)
-    is_new = (occ2 * (1.0 - prev)).unsqueeze(-1)
-
-    # --- (8) frame_frac：当前帧在 scenelet 内的相对位置 -------------------------
-    frac = (torch.arange(T, dtype=dt, device=dev).view(T, 1) / max(T - 1, 1)).expand(T, N)
-    frac = frac.unsqueeze(-1) * occ
-
-    return torch.cat((occ, zone_cnt, zone_stop, zone_speed, near_cnt, age, is_new, frac), dim=2)
+    previous = torch.cat((torch.zeros(1, n, dtype=dtype, device=device), occ2[:-1]), dim=0)
+    is_new = (occ2 * (1.0 - previous)).unsqueeze(-1)
+    fraction = (torch.arange(t, dtype=dtype, device=device).view(t, 1)
+                / max(t - 1, 1)).expand(t, n).unsqueeze(-1) * occ
+    return torch.cat((occ, zone_count, zone_stop, zone_speed, near_count,
+                      age, is_new, fraction), dim=2)
 
 
-# ----------------------------------------------------------------------------
-# 组 4：official_kinematics —— 官方 SinD 已经给好的运动学量（本次新增，第一优先）
-#   vx/vy/ax/ay（地面系速度/加速度）、v_lon/v_lat/a_lon/a_lat（车体系纵向/横向）、
-#   yaw_rad（车身朝向）/ heading_rad（运动方向）。
-#   角度用 sin/cos 两个通道，避免 0/2π 的环绕跳变；速度/加速度除以典型量纲保持 O(1)。
-#   这些列由 convert_sind_to_hdaagt.py 写进 CSV，再由 config 的 aux_columns_to_keep 选入。
-# ----------------------------------------------------------------------------
-def build_official_kinematics(c, cfg):
-    aux = c['aux']  # (T, N, 10): vx,vy,ax,ay,v_lon,v_lat,a_lon,a_lat,yaw,heading
-    flg = c['flg']  # (T, N, 1)，空槽为 0
-    if aux.size(-1) != 10:
-        raise RuntimeError(
-            "official_kinematics 需要 10 个 aux 列（vx,vy,ax,ay,v_lon,v_lat,a_lon,a_lat,yaw,heading），"
-            "实际 %d 个；请检查 config 的 aux_columns_to_keep 是否与 CSV 列对齐" % aux.size(-1))
-    vx, vy, ax, ay, v_lon, v_lat, a_lon, a_lat, yaw, heading = torch.unbind(aux, dim=2)
-    feat = torch.stack([
-        vx / 10.0, vy / 10.0,
-        ax / 5.0, ay / 5.0,
-        v_lon / 10.0, v_lat / 10.0,
-        a_lon / 5.0, a_lat / 5.0,
-        torch.sin(yaw), torch.cos(yaw),
-        torch.sin(heading), torch.cos(heading),
-    ], dim=2)
-    return feat * flg
-
-
-# ----------------------------------------------------------------------------
-# 注册表：通道数必须与 build 函数实际返回的宽度一致（build_features 会断言）
-# 顺序 = 通道顺序，新增组请加在末尾（保证老通道号不漂）
-# ----------------------------------------------------------------------------
 REGISTRY = {
-    'base':       (build_base,       7),
+    'base': (build_base, 8),
     'kinematics': (build_kinematics, 7),
     'road_state': (build_road_state, 8),
-    'official_kinematics': (build_official_kinematics, 12),
 }
 
-# 各组默认开关：base 默认开（可用 use_base: false 关闭）；其余不写 key 时用这里的默认值
 DEFAULT_ON = {
-    'base':       True,
+    'base': True,
     'kinematics': True,
-    'road_state': False,   # 新特征默认关 → 不写 key 的配置行为与旧版完全一致
-    'official_kinematics': False,
+    'road_state': False,
 }
 
 
 def is_enabled(name, cfg):
+    if name == 'base':
+        return True
     return bool(cfg.get('use_' + name, DEFAULT_ON.get(name, False)))
 
 
 def enabled_groups(cfg):
-    return [g for g in REGISTRY if is_enabled(g, cfg)]
+    return [name for name in REGISTRY if is_enabled(name, cfg)]
 
 
 def n_derived(cfg):
-    return sum(REGISTRY[g][1] for g in enabled_groups(cfg))
+    return sum(REGISTRY[name][1] for name in enabled_groups(cfg))
 
 
-def build_features(fs, cfg):
-    """按注册顺序拼接：原始列 + 各启用组。返回 (T, N, NFeatures + Σn)。
-
-    fs 的前 NFeatures 个通道是“原始列”（xy / Zone / 路灯），之后可以跟 aux 列
-    （例如官方运动学 vx/vy/…）。aux 列只用于派生特征，不直接作为模型输入，
-    因此不会让 input_size 无谓膨胀，也不会把未归一化的 m/s 直接喂进线性分支。
-    """
-    n_base = len(cfg['Columns_to_keep']) + (1 if cfg.get('append_valid') else 0)
-    fs_base = fs[:, :, :n_base]
-    fs_aux = fs[:, :, n_base:]
-    c = _common(fs_base, cfg)
-    c['aux'] = fs_aux
-    out = [fs_base]
-    for name, (fn, n) in REGISTRY.items():
+def build_features(fs, cfg, valid_mask):
+    """Return raw continuous meter inputs and enabled derived channels."""
+    c = _common(fs, valid_mask, cfg)
+    valid = c['valid'].unsqueeze(-1)
+    out = [fs * valid.to(fs.dtype)]
+    for name, (fn, expected) in REGISTRY.items():
         if not is_enabled(name, cfg):
             continue
-        ch = fn(c, cfg)
-        if ch.size(-1) != n:
+        channels = fn(c, cfg)
+        if channels.size(-1) != expected:
             raise RuntimeError(
-                "特征组 '%s' 声明 %d 个通道，实际返回 %d 个（请同步修改 REGISTRY）"
-                % (name, n, ch.size(-1)))
-        out.append(ch)
+                "feature group '%s' declares %d channels but produced %d"
+                % (name, expected, channels.size(-1)))
+        out.append(channels)
     return torch.cat(out, dim=2)

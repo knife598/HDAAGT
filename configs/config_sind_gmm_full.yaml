@@ -1,0 +1,67 @@
+# 合并后的默认训练入口。采用 jwj 的 75 段全量数据和 GMM 实验设置。
+description: 'SinD full75 | main motion-aligned graph backbone + jwj GMM'
+detection_path: '/home/ky1/sjkx/data/SinD_v2_full_merged.csv'
+Headers: ['Frame','ID','BBx','BBy','W','L','Cls','Tr1','Tr2','Tr3','Tr4','Zone','Xreal','Yreal','vx','vy','ax','ay','v_lon','v_lat','a_lon','a_lat','yaw_rad','heading_rad']
+# 现有全量转换文件没有车道标签。0 表示未知车道，不能假装为已标注车道。
+# 使用带真实 Lane 字段的数据时改成 Lane: 'Lane'。
+csv_columns:
+  Lane: null
+lane_feature: true
+graph_attention: true
+startup_prediction: false
+
+generate_data: true
+cache_dir: 'Pickled/SinDFullMotionGMM'
+best_model_path: 'Pickled/SinDFullMotionGMM/best_model.pth'
+Load_Model: false
+Load_Model_Path: 'Pickled/SinDFullMotionGMM/best_model.pth'
+Train: true
+Test: true
+
+prediction_mode: motion_aligned
+output_mode: gmm
+gmm_components: 3
+decode_mode: top1
+loss_type: gmm_nll
+gmm_log_std_min: -1.0
+gmm_log_std_max: 2.0
+gmm_residual_clip: 20.0
+gmm_entropy_weight: 0.0
+loss_time_weight: ramp
+loss_time_weight_end: 15.0
+select_metric: ade
+
+hidden_size: 128
+num_heads: 4
+Nnodes: 48
+dropout: 0.3
+xy_indx: [0, 1]
+Traffic_indx: [2, 3, 4, 5, 6]
+trf_embedding_dict_size: [12, 9, 9, 9, 9]
+trf_embedding_dim: [48, 40, 40, 40, 40]
+coordinate_origin_m: [-10.1592, -3.2266]
+coordinate_scale_m: 102.8628
+adjacency_scale_m: 10.0
+frame_rate_hz: 10.0
+sl: 30
+future: 30
+dwn_smple: 2
+sw: 8
+sn: 5
+split_mode: random_blocks
+train_ratio: 0.8
+val_ratio: 0.1
+seed: 42
+split_seed: 42
+
+learning_rate: 0.0005
+schd_stepzise: 12
+gamma: 0.2
+epochs: 64
+patience_limit: 8
+clip: 0.5
+batch_size: 128
+device: 'cuda:0'
+smooth_l1_beta_m: 1.0
+use_kinematics: false
+use_road_state: false

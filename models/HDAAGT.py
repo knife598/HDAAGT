@@ -3,39 +3,29 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from models.modules import *
+from models.motion import MotionResidualHead
 
 # 第一层 ==================================
 # 说明：早前尝试过"运动历史编码器"（把最近 K 帧相对位移编码后与位置嵌入相加），
 # 因位置表示随后进入 DAAG 的 exp(score)（modules.py 里 score 近似随输入范数平方增长）
 # 而两次在训练中途梯度爆炸成 NaN，已整体删除，改用输入特征通道（utilz/features.py）。
 # 第二层
-# 处理车辆的位置坐标（BBx、BBy）
+# 处理车辆的连续米制坐标。
 # 用 DAAG 建模车辆间空间交互，用时序卷积捕捉时间运动模式
 class Positional_Encoding_Layer(nn.Module):
-    def __init__(self, hidden_size, num_att_heads, xy_indx, pos_embedding_dim,pos_embedding_dict_size, nnodes, sl, dropout=0.2,
-                 output_mode='grid', centre=None, scale=None, valid_idx=None):
+    def __init__(self, hidden_size, num_att_heads, xy_indx, nnodes, sl,
+                 coordinate_origin_m, coordinate_scale_m, dropout=0.2):
         super().__init__()
         self.hidden_size = hidden_size
         self.xy_indx = xy_indx
-        self.output_mode = output_mode
-        self.valid_idx = valid_idx
-        self.centre = centre if centre is not None else [0.0, 0.0]
-        self.scale = scale if scale is not None else [1.0, 1.0]
-
-        if output_mode in ('regression', 'gmm'):
-            # 米制连续坐标：归一化到 O(1) 后走一个小 MLP 到 2*hidden_size
-            self.pos_mlp = nn.Sequential(
-                nn.Linear(len(xy_indx), 2 * hidden_size),
-                nn.LeakyReLU(0.01),
-                nn.Linear(2 * hidden_size, 2 * hidden_size),
-            )
-            self.pos_norm = nn.LayerNorm(2 * hidden_size)  # 约束送入 DAAG 的范数，防 exp(score) 溢出
-        else:
-            # Embeddings of the positional features 坐标 Embedding 列表
-            self.Postional_embeddings = nn.ModuleList() # nn.ModuleList：专门管理多个子模块的列表
-            for i in range(len(xy_indx)):
-                self.Postional_embeddings.append(nn.Embedding(pos_embedding_dict_size[i], pos_embedding_dim[i], padding_idx=0))
-            # nn.Embedding：将离散整数映射为稠密向量，两个embedding层，对应BBX与BBy
+        self.coordinate_scale_m = float(coordinate_scale_m)
+        self.register_buffer('coordinate_origin_m', torch.as_tensor(coordinate_origin_m, dtype=torch.float32))
+        self.coordinate_encoder = nn.Sequential(
+            nn.Linear(len(xy_indx), 2 * hidden_size),
+            nn.LayerNorm(2 * hidden_size),
+            nn.GELU(),
+            nn.Linear(2 * hidden_size, 2 * hidden_size),
+        )
 
         # Temporal Convolution and Positional Attention layers 时间卷积层和位置注意力层
         self.TemporalConv = TemporalConv(2*hidden_size, sl)
@@ -54,30 +44,13 @@ class Positional_Encoding_Layer(nn.Module):
         
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, Scene, Scene_mask, adj):
+    def forward(self, Scene, Scene_mask, adj, valid_mask):
         B, SL, Nnodes, _ = Scene.size()
 
-        if self.output_mode in ('regression', 'gmm'):
-            # 连续坐标：先归一化再 MLP
-            x = Scene[:, :, :, self.xy_indx[0]]
-            y = Scene[:, :, :, self.xy_indx[1]]
-            xn = (x - self.centre[0]) / self.scale[0]
-            yn = (y - self.centre[1]) / self.scale[1]
-            pos = torch.stack((xn, yn), dim=-1)          # [B, SL, N, 2]
-            Pos_embd = self.pos_mlp(pos)                 # [B, SL, N, 2*hidden]
-            if self.valid_idx is not None:
-                # 空槽的 x/y=0 是伪坐标，必须把对应 embedding 归零，避免漏进 TemporalConv
-                occ = (Scene[:, :, :, self.valid_idx] != 0).to(Pos_embd.dtype).unsqueeze(-1)
-                Pos_embd = Pos_embd * occ
-            Pos_embd = self.pos_norm(Pos_embd)
-        else:
-            # Embedding the positional features
-            positional_embedding = []
-            for n, indx in enumerate(self.xy_indx):
-                positional_embedding.append(self.Postional_embeddings[n](Scene[:,:,:,indx].long()))
-            Pos_embd = torch.cat(positional_embedding, dim=-1)
-
-
+        coordinates = Scene[:, :, :, self.xy_indx].float()
+        coordinates = (coordinates - self.coordinate_origin_m) / self.coordinate_scale_m
+        Pos_embd = self.coordinate_encoder(coordinates)
+        Pos_embd = Pos_embd * valid_mask.unsqueeze(-1).to(Pos_embd.dtype)
 
         # DAAG layer
         Pos_embd = self.DAAG(Pos_embd, adj) 
@@ -127,17 +100,12 @@ class Traffic_Encoding_Layer(nn.Module):
          # i = 0~4，对应5个特征：车辆所在区域+东、西、南、北四个方向的红绿灯
         
         # For the Linear features, we consider the followinng fully connected layers
-        self.has_linear = Num_linear_inputs > 0
-        if self.has_linear:
-            self.LE_LN1 = nn.LayerNorm(Num_linear_inputs)
-            self.Linear_Embedding1 = nn.Linear(Num_linear_inputs, self.Linear_Embedding_dim)
-            self.LE_LN2 = nn.LayerNorm(self.Linear_Embedding_dim)
-            self.Linear_Embedding2 = nn.Linear(self.Linear_Embedding_dim, self.Linear_Embedding_dim)
-            self.LE_LN3 = nn.LayerNorm(self.Linear_Embedding_dim)
-            self.Linear_Embedding3 = nn.Linear(self.Linear_Embedding_dim, self.Linear_Embedding_dim)
-        else:
-            # 没有任何连续特征时：用可学习常量补齐 Linear_Embedding_dim，保证维度对齐
-            self.lin_const = nn.Parameter(torch.zeros(self.Linear_Embedding_dim))
+        self.LE_LN1 = nn.LayerNorm(Num_linear_inputs)
+        self.Linear_Embedding1 = nn.Linear(Num_linear_inputs, self.Linear_Embedding_dim)
+        self.LE_LN2 = nn.LayerNorm(self.Linear_Embedding_dim)
+        self.Linear_Embedding2 = nn.Linear(self.Linear_Embedding_dim, self.Linear_Embedding_dim)
+        self.LE_LN3 = nn.LayerNorm(self.Linear_Embedding_dim)
+        self.Linear_Embedding3 = nn.Linear(self.Linear_Embedding_dim, self.Linear_Embedding_dim)
         # 3 层 MLP，每层结构：LayerNorm → Linear → LeakyReLU → Rezero 残差
         
         # Traffic Attention
@@ -159,15 +127,13 @@ class Traffic_Encoding_Layer(nn.Module):
             Traffic_embedding.append(self.Traffic_embeddings[n](Scene[:,:,:,indx].long()))
         Trf_embd = torch.cat(Traffic_embedding, dim=-1)
         # Linear Embedding 线性嵌入
-        if self.has_linear:
-            Lin_embd = self.LE_LN1(Scene[:,:,:,self.Linear_indx])
-            Lin_embd1 = self.Linear_Embedding1(Lin_embd)
-            Lin_embd2 = self.LE_Rezero2* self.Linear_Embedding2(F.leaky_relu(Lin_embd1)) + Lin_embd1
-            Lin_embd = self.LE_Rezero3* self.Linear_Embedding3(F.leaky_relu(Lin_embd2)) + Lin_embd2
-        else:
-            Lin_embd = self.lin_const.expand(B, SL, Nnodes, self.Linear_Embedding_dim)
+        Lin_embd = self.LE_LN1(Scene[:,:,:,self.Linear_indx])
+        Lin_embd1 = self.Linear_Embedding1(Lin_embd)
+        Lin_embd2 = self.LE_Rezero2* self.Linear_Embedding2(F.leaky_relu(Lin_embd1)) + Lin_embd1
+        Lin_embd = self.LE_Rezero3* self.Linear_Embedding3(F.leaky_relu(Lin_embd2)) + Lin_embd2
 
-        Trf_embd = torch.cat((Trf_embd, Lin_embd), dim=-1).reshape(B*Nnodes, SL, 2*self.hidden_size)
+        Trf_embd = torch.cat((Trf_embd, Lin_embd), dim=-1)
+        Trf_embd = Trf_embd.permute(0, 2, 1, 3).reshape(B*Nnodes, SL, 2*self.hidden_size)
         Trf_embd = torch.cat((Trf_embd, Leaky_residual), dim =-1)
         # 拼接+重塑-Leaky_residual 来自第一层的 TemporalConv 输出，它包含了：
         # 位置信息：通过 TemporalConv 从坐标中提取的运动模式
@@ -177,7 +143,7 @@ class Traffic_Encoding_Layer(nn.Module):
         # Traffic Attention
         Trf_embd = Trf_embd + positional_encoding(Trf_embd, 3*self.hidden_size)
         # 源自modules.py的positional_encoding() 生成 [15, 384] 的正余弦位置编码矩阵，广播加到 Trf_embd 上
-        Trf_embd_att = self.Traffic_Att(Trf_embd, Trf_embd, Trf_embd, key_padding_mask = Scene_mask)[0] #key_padding_mask = src_mask
+        Trf_embd_att = self.Traffic_Att(Trf_embd, Trf_embd, Trf_embd, key_padding_mask=Scene_mask, need_weights=False)[0]
         # Q=K=V → 自注意力
         Trf_embd = self.dropout(self.Traffic_Rezero*Trf_embd_att + Trf_embd)
         # Rezero 残差：注意力贡献 × 可学习系数（初始0）+ 原始信号
@@ -223,22 +189,20 @@ class Encoder_DAAG(nn.Module):
 
         # 三个子层
         self.Positional_Encoding_Layer = Positional_Encoding_Layer(hidden_size=self.hidden_size, num_att_heads=num_heads,
-                                                                xy_indx=self.xy_indx, pos_embedding_dim=config['pos_embedding_dim'],
-                                                                pos_embedding_dict_size=config['pos_embedding_dict_size'],
+                                                                xy_indx=self.xy_indx,
                                                                 nnodes=config['Nnodes'], sl=config['sl'] // config['dwn_smple'],
-                                                                output_mode=config.get('output_mode', 'grid'),
-                                                                centre=config.get('centre', None),
-                                                                scale=config.get('coord_scale', None),
-                                                                valid_idx=config.get('valid_index', None))
+                                                                coordinate_origin_m=config['coordinate_origin_m'],
+                                                                coordinate_scale_m=config['coordinate_scale_m'],
+                                                                dropout=float(config.get('dropout', 0.2)))
         self.Traffic_Encoding_Layer = Traffic_Encoding_Layer(hidden_size = self.hidden_size,
                                                              num_att_heads = num_heads, Traffic_indx = self.Traffic_indx, trf_embedding_dim = config['trf_embedding_dim'],
                                                              trf_embedding_dict_size = config['trf_embedding_dict_size'], Num_linear_inputs = len(self.Linear_indx),
-                                                             Linear_indx = self.Linear_indx)
+                                                             Linear_indx = self.Linear_indx, dropout=float(config.get('dropout', 0.2)))
         self.Mixed_Att_Layer = Mixed_Attention_Layer(hidden_size = 3*self.hidden_size, num_att_heads = num_heads)
 
 
-    def forward(self, Scene, Scene_mask, Adj_mat):
-        Pos_embd, Leaky_Res = self.Positional_Encoding_Layer(Scene, Scene_mask, Adj_mat)
+    def forward(self, Scene, Scene_mask, Adj_mat, valid_mask):
+        Pos_embd, Leaky_Res = self.Positional_Encoding_Layer(Scene, Scene_mask, Adj_mat, valid_mask)
         # 第一层：位置编码
         Traffic_embd = self.Traffic_Encoding_Layer(Scene, Scene_mask, Leaky_Res)
         # 第二层：交通编码（接收第一层的 Leaky_Res）
@@ -248,53 +212,45 @@ class Encoder_DAAG(nn.Module):
 
 
 class Projection(nn.Module):
-    def __init__(self, hidden_size, output_size, output_dict_size, Nnodes, output_mode='grid'):
+    def __init__(self, hidden_size, output_size, Nnodes):
         super(Projection, self).__init__()
-        self.output_dict_size = output_dict_size
-        self.output_mode = output_mode
         self.Nnodes = Nnodes
         self.LN = nn.LayerNorm(hidden_size)
-        if output_mode in ('regression', 'gmm', 'grid_delta'):
-            self.linear2 = nn.Linear(hidden_size, output_size)
-        else:
-            self.linear2 = nn.Linear(hidden_size, output_size*output_dict_size)
+        self.linear2 = nn.Linear(hidden_size, output_size)
         self.output_size = output_size
         
 
     def forward(self, x):
         B, SL, _ = x.size()
         x = self.LN(x) # 数值被归一化
-        x = self.linear2(x)
-        if self.output_mode in ('regression', 'gmm', 'grid_delta'):
-            return x.reshape(B//self.Nnodes, self.Nnodes, SL, self.output_size).permute(0,2,1,3) # [B, SL, Nnodes, output_size]
-        return x.reshape(B//self.Nnodes, self.Nnodes, SL, self.output_size, self.output_dict_size).permute(0,2,1,3,4) # [B, SL, Nnodes, output_size, output_dict_size]
+        x = self.linear2(x).reshape(B//self.Nnodes, self.Nnodes, SL, self.output_size).permute(0,2,1,3)
+
+        return x
 
 
 class HDAAGT(nn.Module):
     def __init__(self, config):
         super().__init__()
+        self.motion_head = None
+        if config.get('prediction_mode') in ('motion_residual', 'motion_aligned'):
+            self.motion_head = MotionResidualHead(config)
+            return
         self.hidden_size = config['hidden_size']
+        output_size = len(config['xy_indx'])
         Nnodes = config['Nnodes']
-        self.output_mode = config.get('output_mode', 'grid')
-        if self.output_mode == 'gmm':
-            self.n_components = int(config.get('gmm_components', 5))
-            output_size = self.n_components * 5   # 每分量 [mu_x, mu_y, log_std_x, log_std_y, logit]
-        else:
-            output_size = len(config['xy_indx'])
         self.encoder = Encoder_DAAG(config)
-        self.proj = Projection(3*self.hidden_size, output_size,
-                               output_dict_size=config.get('output_dict_size', 1024),
-                               Nnodes=Nnodes, output_mode=self.output_mode)
-        # 温度：原代码写死 /20，现在从配置读；不写这个键时仍然等于 20，行为不变
-        self.temperature = 1.0 if self.output_mode in ('regression', 'gmm', 'grid_delta') else float(config.get('Temperature', 20.0))
-        if self.temperature <= 0:
-            raise ValueError("config['Temperature'] 必须 > 0，当前 = %r" % (self.temperature,))
-    def forward(self, scene: torch.Tensor, src_mask, adj_mat: torch.Tensor):
-        enc_out = self.encoder(scene, src_mask, adj_mat)
-        proj = self.proj(enc_out)
-        if self.output_mode not in ('regression', 'gmm', 'grid_delta'):
-            proj = proj / self.temperature  # 原版写死 /20
-        return proj
+        self.proj = Projection(3*self.hidden_size, output_size, Nnodes=Nnodes)
+        self.coordinate_scale_m = float(config['coordinate_scale_m'])
+        self.register_buffer('coordinate_origin_m', torch.as_tensor(
+            config['coordinate_origin_m'], dtype=torch.float32))
+
+    def forward(self, scene: torch.Tensor, src_mask, adj_mat: torch.Tensor, valid_mask,
+                return_startup=False):
+        if self.motion_head is not None:
+            return self.motion_head(scene, valid_mask, adj_mat, return_startup)
+        enc_out = self.encoder(scene, src_mask, adj_mat, valid_mask)
+        normalized_xy = self.proj(enc_out)
+        return normalized_xy * self.coordinate_scale_m + self.coordinate_origin_m
 
 if __name__ == "__main__":
     print("Yohoooo, Ran a Wrong Script!")

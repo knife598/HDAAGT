@@ -1,0 +1,111 @@
+detection_path: 'data/changchun_signals_with_first_car.csv'
+csv_columns:
+  Tr1: null
+  Tr2: null
+  Tr3: '1'
+  Tr4: '2'
+  Lane: 'Lane'
+  FirstCar: '首车'
+signal_by_zone: {3: 1, 7: 1, 5: 2, 9: 2}
+# 固定现有权重的推理开关
+inference_modules:           # 推理模块开关
+  motion_residual: true      # 学习的运动残差
+  graph_attention: true      # 运动分支的图注意力
+  front_vehicle_edge: true   # 图中的同车道直接前车边
+  vehicle_type_input: true   # 网络的车辆类别输入
+  lane_input: true           # 网络的车道输入
+  signal_input: true         # 网络的灯色和转绿特征
+  first_car_input: true      # 网络的首车标记输入
+  queue_startup_model: true  # 排队车辆的首车权重分支混合
+  startup_gate: true         # 起步概率对预测位移的控制
+  green_start: true          # 转绿后的首车起步修正
+  green_lateral_damping: true # 静止首车的横向漂移抑制
+  red_release_guard: true    # 红灯等待修正
+  follower_delay: true       # 后车反应时间约束
+  lane_routes: true          # 车道路径软约束
+lane_feature: true
+lane_routes:
+  path: 'data/changchun_lane_routes.json'
+  weight: 0.6
+graph_attention: true
+startup_prediction: true
+startup_no_event_weight: 0.1
+startup_no_event_logit_bias: 3.5
+queue_baseline_checkpoint: 'Pickled/ChangchunGraphQueueBaseline/best_motion.pth'
+queue_startup_weight: 0.75
+queue_reaction_delay_s: 0.7
+queue_red_guard_margin_s: 1.0
+queue_green_profile:
+  reaction_tail_fraction: 0.60
+  correction_weight: 0.50
+  creeping_speed_mps: 0.1
+  creeping_correction_boost: 0.35
+  stationary_damping_weight: 0.65
+  lateral_damping_distance_m: 2.0
+  initial_speed_mps: 1.1
+  acceleration_mps2: 2.2
+  delay_steps_by_light:
+    1: [7, 10, 10, 12, 14, 14, 15, 15, 15, 15, 15, 17, 17, 19, 21, 22, 22, 23, 24,
+        24, 24, 26, 27, 30, 31, 33, 33, 34, 34, 35, 38, 40, 41, 42, 42, 42, 44, 45,
+        46, 46, 46, 46, 47, 53, 65, 71, 72, 75, 86]
+    2: [36, 41, 44, 46, 48, 49, 49, 49, 50, 50, 51, 52, 53, 54, 54, 54, 56, 56,
+        58, 59, 59, 59, 60, 60, 61, 62, 63, 64, 64, 66, 67, 67, 68, 69, 70, 71,
+        71, 71, 71, 76, 80, 81, 82, 85, 85, 86, 117]
+signal_phase_only: true
+startup_loss_weight: 0.1
+startup_stop_speed_mps: 0.5
+startup_move_speed_mps: 0.8
+queue_wait_distance_m: 60.0
+queue_edge_gap_m: 20.0
+queue_geometry:
+  3: [-31.979, 14.2601, -0.046843, 0.998902]
+  7: [-10.3017, -20.1024, 0.051057, -0.998696]
+  5: [-3.88, 7.1375, 0.99889, 0.047094]
+  9: [-39.2332, -13.3849, -0.999122, -0.041886]
+
+generate_data: true
+cache_dir: 'Pickled/ChangchunQueueCausalFeatures'
+best_model_path: 'Pickled/ChangchunFirstCar/best_motion.pth'
+Load_Model: true
+Load_Model_Path: 'Pickled/ChangchunFirstCar/best_motion.pth'
+Train: false
+Test: true
+
+prediction_mode: motion_aligned
+split_mode: chronological_disjoint
+agent_type_vocab_size: 8
+hidden_size: 192
+num_heads: 4
+Nnodes: 64
+dropout: 0.2
+xy_indx: [0, 1]
+Traffic_indx: [2, 3, 4, 5, 6]
+trf_embedding_dict_size: [12, 9, 9, 9, 9]
+trf_embedding_dim: [48, 40, 40, 40, 40]
+
+coordinate_origin_m: [0.0, 0.0]
+coordinate_scale_m: 50.0
+adjacency_scale_m: 20.0
+frame_rate_hz: 9.99
+sl: 30
+future: 30
+sw: 4
+sn: 10
+dwn_smple: 1
+train_ratio: 0.70
+val_ratio: 0.15
+
+learning_rate: 0.001
+schd_stepzise: 20
+gamma: 0.5
+epochs: 50
+patience_limit: 10
+clip: 0.25
+batch_size: 16
+device: 'cuda:0'
+seed: 42
+split_seed: 42
+smooth_l1_beta_m: 1.0
+fde_loss_weight: 0.5
+use_kinematics: true
+use_road_state: false

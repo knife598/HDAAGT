@@ -1,0 +1,94 @@
+# ============================================================
+# HDAAGT-revise | SinD Tianjin 官方运动学特征（第一优先）
+# 数据：tools/convert_sind_to_hdaagt.py 从官方 Veh_smoothed_tracks.csv 生成的 24 列 CSV
+# 输入 = 7 原始 + 8 base + 7 kinematics(网格派生) + 12 official_kinematics = 34 通道
+# 消融：把 use_official_kinematics 改成 false，同一份 CSV 直接对比（aux 列被忽略）
+# ============================================================
+
+model_name: "HDAAGT"
+description: "SinD Tianjin official-kinematics | 34ch | ce_l1 0.3 | decode=expect | seed42"
+verbal: true
+
+detection_path: '/home/ky1/sjkx/data/Tianjin_8_2_1_kin.csv'
+Zoneconf_path: 'configs/ZoneConf.yaml'
+generate_data: true
+Load_Model: false
+Load_Model_Path: 'Pickled/best_trained_model.pth'
+Train: true
+Test: true
+Test_during_training: true
+
+# ---------- 模型结构 ----------
+hidden_size: 128
+num_heads: 4
+Nusers: 48
+Nnodes: 48
+concat: False
+dropout: 0.2
+output_dict_size: 1024
+Temperature: 5.0
+
+# ---------- 数据列（24 列，与 convert_sind_to_hdaagt.py 的 OUT_HEADERS 一致）----------
+Headers: ['Frame','ID','BBx','BBy','W','L','Cls','Tr1','Tr2','Tr3','Tr4','Zone','Xreal','Yreal','vx','vy','ax','ay','v_lon','v_lat','a_lon','a_lat','yaw_rad','heading_rad']
+Columns_to_keep: [2,3,11,7,8,9,10]
+aux_columns_to_keep: [14,15,16,17,18,19,20,21,22,23]
+
+trf_embedding_dict_size: [12,9,9,9,9]
+trf_embedding_dim: [48,40,40,40,40]
+
+pos_embedding_dict_size: [1024,1024]
+pos_embedding_dim: [128,128]
+xy_indx: [0,1]
+Traffic_indx: [2,3,4,5,6]
+# Linear_indx 由 utilz/layout.py 自动覆盖：34ch 时为 [7..33]
+Linear_indx: [7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33]
+
+sos: [1008,1008,10,7,7,7,7]
+eos: [1016,1016,11,8,8,8,8]
+NZones: 10
+NTrfL: 4
+
+# ---------- 时序窗口 ----------
+sl: 30
+future: 30
+sw: 4
+sn: 10
+Centre: [512,512]
+dwn_smple: 2
+
+# ---------- 数据增强 ----------
+noise_multiply: 5
+noise_amp: 3
+noise_ratio: 0.5
+
+# ---------- 训练 ----------
+learning_rate: !!float 8e-4
+schd_stepzise: 12
+gamma: 0.2
+epochs: 64
+patience_limit: 8
+clip: 0.25
+batch_size: 128
+device: 'cuda:0'
+seed: 42
+# 数据集切分比例（train / validation / test）
+train_ratio: 0.8
+val_ratio: 0.1
+test_ratio: 0.1
+
+# ---------- 特征开关（utilz/features.py 的 REGISTRY 读这些键）----------
+use_kinematics: true          # 7 个网格派生运动学特征
+use_road_state: false         # 8 个道路状态特征（本实验关闭）
+use_official_kinematics: true # 12 个官方运动学特征（本次新增）
+stop_speed_px: 0.5
+near_radius_px: 100.0
+
+# ---------- 损失（utilz/losses.py）----------
+loss_type: 'ce_l1'
+mask_empty_in_loss: true
+expect_l1_lambda: 0.3
+expect_l1_scale: 50.0
+decode_mode: 'expect'
+
+# ---------- 其他 ----------
+save_loss_threshold: 3.0

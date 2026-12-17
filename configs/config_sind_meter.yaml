@@ -8,7 +8,7 @@ model_name: "HDAAGT"
 description: "SinD meter regression baseline | smooth-L1 beta=1.0 | 34ch+Valid | seed42"
 verbal: true
 
-detection_path: '/home/ky1/sjkx/data/SinD_4scene_merged.csv'
+detection_path: '/home/ky1/sjkx/data/SinD_v2_full_merged.csv'
 Zoneconf_path: 'configs/ZoneConf.yaml'
 generate_data: true
 Load_Model: false
@@ -54,8 +54,8 @@ NZones: 10
 NTrfL: 4
 
 # ---------- 米制归一化（模型内部把 x/y 压到 O(1)，输出仍是绝对米）----------
-centre: [-8.4315, -3.2266]
-coord_scale: [82.1512, 95.5022]  # 米，半程尺度，把坐标压到约 [-1,1]
+centre: [-10.1592, -3.2266]
+coord_scale: [102.8628, 95.5022]  # 米，半程尺度，把坐标压到约 [-1,1]
 vel_scale: 2.0             # m/frame，派生特征 dx/dy 的归一化量纲
 adj_scale: 10.0            # 米，邻接矩阵距离归一化量纲
 

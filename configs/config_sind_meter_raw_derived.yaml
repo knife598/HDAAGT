@@ -3,7 +3,7 @@ model_name: "HDAAGT"
 description: "SinD meter raw+derived | 15ch | delta | smooth-L1 | seed42"
 verbal: true
 
-detection_path: '/home/ky1/sjkx/data/SinD_4scene_merged.csv'
+detection_path: '/home/ky1/sjkx/data/SinD_v2_full_merged.csv'
 Zoneconf_path: 'configs/ZoneConf.yaml'
 generate_data: true
 Load_Model: false
@@ -43,8 +43,8 @@ eos: [0,0,0,0,0,0,0,0]
 NZones: 10
 NTrfL: 4
 
-centre: [-8.4315, -3.2266]
-coord_scale: [82.1512, 95.5022]
+centre: [-10.1592, -3.2266]
+coord_scale: [102.8628, 95.5022]
 vel_scale: 2.0
 adj_scale: 10.0
 

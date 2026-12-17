@@ -1,0 +1,87 @@
+# “网格输入 + Δ 输出”：位置用 BBx/BBy 离散 token 编码，输出用连续回归头预测 token 位移
+# 用于补齐 2×2 消融：对比 meter-Δ，隔离“输入离散化”的影响
+model_name: "HDAAGT"
+description: "SinD grid-delta | base-only | 14ch | smooth-L1 | seed42"
+verbal: true
+
+detection_path: '/home/ky1/sjkx/data/SinD_v2_full_merged.csv'
+Zoneconf_path: 'configs/ZoneConf.yaml'
+generate_data: true
+Load_Model: false
+Load_Model_Path: 'Pickled_grid_delta/best_trained_model.pth'
+Train: true
+Test: true
+Test_during_training: true
+
+output_mode: 'grid_delta'   # 网格 embedding 输入 + 连续 Δ 回归输出
+target_mode: 'delta'
+
+hidden_size: 128
+num_heads: 4
+Nusers: 48
+Nnodes: 48
+concat: False
+dropout: 0.2
+output_dict_size: 1024      # 仅兼容读取；grid_delta 输出连续头，不使用
+Temperature: 5.0            # 仅兼容读取；grid_delta 不除温度
+
+Headers: ['Frame','ID','BBx','BBy','W','L','Cls','Tr1','Tr2','Tr3','Tr4','Zone','Xreal','Yreal','vx','vy','ax','ay','v_lon','v_lat','a_lon','a_lat','yaw_rad','heading_rad']
+Columns_to_keep: [2,3,11,7,8,9,10]   # BBx, BBy, Zone, Tr1..Tr4（离散位置输入）
+aux_columns_to_keep: [14,15,16,17,18,19,20,21,22,23]
+
+trf_embedding_dict_size: [12,9,9,9,9]
+trf_embedding_dim: [48,40,40,40,40]
+pos_embedding_dict_size: [1024,1024]
+pos_embedding_dim: [128,128]
+
+xy_indx: [0,1]
+Traffic_indx: [2,3,4,5,6]
+Linear_indx: []
+
+sos: [1008,1008,10,7,7,7,7]
+eos: [1016,1016,11,8,8,8,8]
+NZones: 10
+NTrfL: 4
+
+centre: [-10.1592, -3.2266]   # 网格模式实际不使用，仅占位
+coord_scale: [102.8628, 95.5022]
+vel_scale: 2.0
+adj_scale: 10.0
+
+sl: 30
+future: 30
+sw: 4
+sn: 10
+Centre: [512,512]
+dwn_smple: 2
+
+noise_multiply: 5
+noise_amp: 3
+noise_ratio: 0.5
+
+learning_rate: !!float 8e-4
+schd_stepzise: 12
+gamma: 0.2
+epochs: 64
+patience_limit: 8
+clip: 1.0
+batch_size: 128
+device: 'cuda:3'
+seed: 42
+train_ratio: 0.8
+val_ratio: 0.1
+test_ratio: 0.1
+
+use_base: true
+use_kinematics: false
+use_road_state: false
+use_official_kinematics: false
+stop_speed_px: 0.5
+near_radius_px: 100.0
+
+loss_type: 'smooth_l1'
+mask_empty_in_loss: true
+smooth_l1_beta: 10.0        # token 单位，约等于 1 m（每 token ≈0.07~0.13 m）
+
+pickle_dir: 'Pickled_grid_delta'
+save_loss_threshold: 3.0

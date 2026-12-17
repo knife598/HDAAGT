@@ -1,168 +1,175 @@
-"""
-train.py —— 训练循环（训练相关的代码都在这里）
-
-    train_model(...)   完整的训练流程：前向 → 损失 → 反传 → 更新参数 → 早停
-    evaluate(...)      在验证集上计算加权平均 loss / ADE（no_grad，不更新参数）
-
-配套文件：
-    test.py         最终测试  test_model(...)
-    utilz/prep.py   两者共用的输入预处理  prep_model_input(...)
-
-拆分理由：训练需要反传与优化器，评估只需 no_grad 前向，两者生命周期不同。
-"""
+"""Training loop for masked, continuous-coordinate trajectory regression."""
 import copy
+import math
 
 import torch
+from utilz.startup import startup_loss, startup_targets
 
+from test import evaluate_loader
+from utilz.decode import trajectory_metric_sums
+from utilz.multimodal import point_prediction
+from utilz.losses import aggregate_loss, compute_loss
+from utilz.prep import prep_model_input
 from utilz.utils import savelog
-from utilz.losses import compute_loss          # 损失统一出口（CE 或 CE+λ·L1）
-from utilz.prep import prep_model_input        # 输入预处理（test.py 也用同一个）
-from utilz.decode import agent_metrics, regression_metrics, regression_metrics_scaled, gmm_metrics  # 车口径 ADE/FDE（剔除空槽）
 
 
-@torch.no_grad()
-def evaluate(model, loader, config, criterion):
-    """在给定 loader 上算加权平均 loss 与 ADE（px 原始口径）。返回 (avg_loss, avg_ade)。"""
-    model.eval()
-    sos = config['sos']
-    eos = config['eos']
-    total_loss = 0.0
-    total_ade = 0.0
-    count = 0
-    for Scene, Target, Adj_Mat_Scene, GridToMeters, Valid in loader:
-        Scene = Scene.to(config['device'])
-        Target = Target.to(config['device'])
-        Adj_Mat_Scene = Adj_Mat_Scene.to(config['device'])
-        GridToMeters = GridToMeters.to(config['device'])
-        Valid = Valid.to(config['device'])
-
-        Scene, Scene_mask, Adj_Mat, Target = prep_model_input(Scene, Adj_Mat_Scene, Target, sos, eos, config)
-        outputs = model(Scene, Scene_mask, Adj_Mat)
-        loss, _ce, _l1 = compute_loss(outputs, Target, Valid, config, criterion)
-        if config.get('output_mode') == 'gmm':
-            _px = gmm_metrics(outputs[:, 1:-1], Target[:, 1:-1], Valid,
-                              n_components=int(config.get('gmm_components', 5)))
-        elif config.get('output_mode') == 'regression':
-            _px = regression_metrics(outputs[:, 1:-1], Target[:, 1:-1], Valid)
-        elif config.get('output_mode') == 'grid_delta':
-            _px = regression_metrics_scaled(outputs[:, 1:-1], Target[:, 1:-1], Valid,
-                                            GridToMeters[:, [0, 2]])
-        else:
-            _px = agent_metrics(outputs[:, 1:-1], Target[:, 1:-1],
-                                mode=config.get('decode_mode'), skip_edge_frames=False)
-        n = Scene.size(0)
-        total_loss += float(loss) * n
-        total_ade += float(_px['ade']) * n
-        count += n
-    if count == 0:
-        return float('inf'), 0.0
-    return total_loss / count, total_ade / count
+def log_saved_training_history(path, checkpoint, log_id):
+    history = checkpoint.get('history') or {}
+    metrics = (
+        ('train_loss', 'train loss', ''),
+        ('train_ade', 'train ADE', ' m'),
+        ('train_fde', 'train FDE', ' m'),
+        ('val_loss', 'val loss', ''),
+        ('val_ade', 'val ADE', ' m'),
+        ('val_fde', 'val FDE', ' m'),
+        ('train_startup_loss', 'train startup CE', ''),
+        ('val_startup_loss', 'val startup CE', ''),
+    )
+    values_by_metric = [(label, unit, history.get(key, ())) for key, label, unit in metrics]
+    epoch_count = max(len(values) for _, _, values in values_by_metric)
+    if epoch_count == 0:
+        savelog(f'No per-epoch training history stored in {path}', log_id)
+        return
+    best_epoch = history.get('best_epoch')
+    title = f'Saved training history for {path} ({epoch_count} completed epochs)'
+    if best_epoch is not None:
+        title += f', selected epoch {best_epoch}'
+    lines = [title]
+    for index in range(epoch_count):
+        fields = [f'{label} {values[index]:.4f}{unit}'
+                  for label, unit, values in values_by_metric
+                  if index < len(values) and math.isfinite(values[index])]
+        if index + 1 == best_epoch:
+            fields.append('selected checkpoint')
+        lines.append(f'Epoch [{index + 1}/{epoch_count}]  ' + ' | '.join(fields))
+    savelog('\n'.join(lines), log_id)
 
 
-def train_model(model, optimizer, criterion, scheduler, train_loader, val_loader, config):
-    print("Training the model ...")
-    patience_limit = config['patience_limit']
-    sos = config['sos']
-    eos = config['eos']
+def train_model(model, optimizer, criterion, scheduler,
+                train_loader, val_loader, config):
+    if len(train_loader) == 0 or len(val_loader) == 0:
+        raise ValueError('training and validation splits must both contain samples')
 
-    train_loss, trainFDE, trainADE = [], [], []
-    best_metric = float('inf')
-    best_epoch = -1
-    Best_Model = copy.deepcopy(model)
+    train_loss, train_ade, train_fde = [], [], []
+    train_startup_loss = []
+    val_loss, val_ade, val_fde = [], [], []
+    val_startup_loss = []
+    best_val_loss = float('inf')
+    best_score = float('inf')
+    select_metric = config.get('select_metric', 'loss')
+    best_state = None
     patience = 0
-    has_val = len(val_loader) > 0
-    select = str(config.get('select_metric', 'loss')).strip().lower()
+    patience_limit = int(config['patience_limit'])
 
-    for epoch in range(config['epochs']):
+    for epoch in range(int(config['epochs'])):
         model.train()
-        epoch_losses, epoch_ADE, epoch_FDE = [], [], []
-        epoch_ce, epoch_l1 = [], []
+        loss_sum = 0.0
+        coord_count = 0
+        ade_sum = 0.0
+        ade_count = 0
+        fde_sum = 0.0
+        fde_count = 0
+        startup_loss_sum = 0.0
+        startup_count = 0
 
-        for Scene, Target, Adj_Mat_Scene, GridToMeters, Valid in train_loader:
+        for Scene, Target, Adj, input_valid, target_valid in train_loader:
             Scene = Scene.to(config['device'])
             Target = Target.to(config['device'])
-            Adj_Mat_Scene = Adj_Mat_Scene.to(config['device'])
-            GridToMeters = GridToMeters.to(config['device'])
-            Valid = Valid.to(config['device'])
+            Adj = Adj.to(config['device'])
+            input_valid = input_valid.to(config['device'])
+            target_valid = target_valid.to(config['device'])
+            Scene, Scene_mask, Adj, target_xy, target_valid = prep_model_input(
+                Scene, Adj, Target, input_valid, target_valid, config)
 
-            optimizer.zero_grad()
-            Scene, Scene_mask, Adj_Mat, Target = prep_model_input(Scene, Adj_Mat_Scene, Target, sos, eos, config)
-            outputs = model(Scene, Scene_mask, Adj_Mat)
-
-            loss, _ce, _l1 = compute_loss(outputs, Target, Valid, config, criterion)
-            if not torch.isfinite(loss):
-                raise RuntimeError(
-                    f"NaN/Inf loss @ epoch {epoch+1}: "
-                    f"Scene finite={bool(torch.isfinite(Scene).all())}, "
-                    f"outputs finite={bool(torch.isfinite(outputs).all())}, "
-                    f"outputs abs max={float(outputs.abs().max()) if torch.isfinite(outputs).all() else 'inf'}, "
-                    f"Target finite={bool(torch.isfinite(Target).all())}, "
-                    f"Valid finite={bool(torch.isfinite(Valid).all())}")
-            if _ce is not None:
-                epoch_ce.append(float(_ce))
-                epoch_l1.append(float(_l1))
+            optimizer.zero_grad(set_to_none=True)
+            if config.get('startup_prediction'):
+                predictions, startup_logits = model(
+                    Scene, Scene_mask, Adj, input_valid, return_startup=True)
+                startup_label, startup_valid = startup_targets(
+                    Scene, target_xy, input_valid, target_valid, config)
+                activation_loss = startup_loss(
+                    startup_logits, startup_label, startup_valid,
+                    float(config['startup_no_event_weight']))
+                loss = (compute_loss(predictions, target_xy, target_valid, config, criterion)
+                        + float(config['startup_loss_weight']) * activation_loss)
+                startup_count += int(startup_valid.sum().item())
+                startup_loss_sum += float(activation_loss.detach()) * int(startup_valid.sum().item())
+            else:
+                predictions = model(Scene, Scene_mask, Adj, input_valid)
+                loss = compute_loss(predictions, target_xy, target_valid, config, criterion)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), config['clip'])
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(config['clip']), error_if_nonfinite=True)
             optimizer.step()
 
+            this_count = int(target_valid.sum().item()) * 2
+            loss_sum += float(loss.detach()) * this_count
+            coord_count += this_count
             with torch.no_grad():
-                if config.get('output_mode') == 'gmm':
-                    _px = gmm_metrics(outputs[:, 1:-1], Target[:, 1:-1], Valid,
-                                      n_components=int(config.get('gmm_components', 5)))
-                elif config.get('output_mode') == 'regression':
-                    _px = regression_metrics(outputs[:, 1:-1], Target[:, 1:-1], Valid)
-                elif config.get('output_mode') == 'grid_delta':
-                    _px = regression_metrics_scaled(outputs[:, 1:-1], Target[:, 1:-1], Valid,
-                                                    GridToMeters[:, [0, 2]])
-                else:
-                    _px = agent_metrics(outputs[:, 1:-1], Target[:, 1:-1],
-                                        mode=config.get('decode_mode'), skip_edge_frames=False)
-            epoch_losses.append(loss.item())
-            epoch_ADE.append(_px['ade'])
-            epoch_FDE.append(_px['fde'])
+                sums = trajectory_metric_sums(
+                    point_prediction(predictions, config.get('decode_mode', 'top1')),
+                    target_xy, target_valid)
+            ade_sum += float(sums[0])
+            ade_count += int(sums[1])
+            fde_sum += float(sums[2])
+            fde_count += int(sums[3])
 
-        trainADE.append(sum(epoch_ADE) / len(train_loader))
-        trainFDE.append(sum(epoch_FDE) / len(train_loader))
-        train_loss.append(sum(epoch_losses) / len(train_loader))
-        scheduler.step()
+        if coord_count == 0:
+            raise ValueError('training split has no valid future coordinates')
+        train_ade.append(ade_sum / max(ade_count, 1))
+        train_fde.append(fde_sum / fde_count if fde_count else float('nan'))
+        train_startup_loss.append(
+            startup_loss_sum / startup_count if startup_count else float('nan'))
+        train_loss.append(aggregate_loss(criterion, loss_sum / coord_count,
+                                         train_ade[-1], train_fde[-1], fde_count))
 
-        # 验证集评估：有验证集用 val loss 选模型/早停，否则退回 train loss
-        if has_val:
-            val_loss, val_ade = evaluate(model, val_loader, config, criterion)
-            metric = val_ade if select == 'ade' else val_loss
-        else:
-            val_loss, val_ade = None, None
-            metric = trainADE[-1] if select == 'ade' else train_loss[-1]
+        validation = evaluate_loader(model, val_loader, config, criterion=criterion)
+        val_loss.append(validation['loss'])
+        val_ade.append(validation['ade'])
+        val_fde.append(validation['fde'])
+        val_startup_loss.append(validation.get('startup_loss', float('nan')))
+        if scheduler is not None:
+            scheduler.step()
 
-        log = (f"Epoch [{epoch+1}/{config['epochs']}], Loss: {train_loss[-1]:.2f}, "
-               f"ADE: {trainADE[-1]:.3f}, FDE: {trainFDE[-1]:.2f}")
-        if epoch_ce:
-            log += f", CE: {sum(epoch_ce)/len(epoch_ce):.3f}, 期望偏差: {sum(epoch_l1)/len(epoch_l1):.1f}px"
-        if has_val:
-            unit = "m" if config.get('output_mode') in ('regression', 'gmm', 'grid_delta') else "px"
-            log += f", val_loss: {val_loss:.3f}, val_ADE: {val_ade:.3f}{unit}"
-        savelog(log, config['ct'])
+        message = (
+            'Epoch [%d/%d], train loss %.4f, train ADE %.3f m, train FDE %.3f m, '
+            'val loss %.4f, val ADE %.3f m, val FDE %.3f m'
+            % (epoch + 1, int(config['epochs']), train_loss[-1], train_ade[-1],
+               train_fde[-1], val_loss[-1], val_ade[-1], val_fde[-1]))
+        if config.get('startup_prediction'):
+            message += ', train startup CE %.4f, val startup CE %.4f' % (
+                train_startup_loss[-1], val_startup_loss[-1])
+        savelog(message, config['ct'])
 
-        # 用 val loss 挑最佳模型（deepcopy），并据此早停
-        if metric < best_metric:
-            best_metric = metric
+        score = validation[select_metric]
+        if math.isfinite(score) and score < best_score:
+            best_score = score
+            best_val_loss = val_loss[-1]
+            best_state = copy.deepcopy(model.state_dict())
             best_epoch = epoch
-            Best_Model = copy.deepcopy(model)
             patience = 0
         else:
             patience += 1
-        if patience > patience_limit:
-            metric_name = ('val_ADE' if select == 'ade' else 'val_loss') if has_val \
-                else ('train_ADE' if select == 'ade' else 'train_loss')
-            savelog(f"early stopping, {metric_name} 连续 {patience} 轮未改善", config['ct'])
-            break
+            if patience >= patience_limit:
+                savelog('Early stopping after %d validation checks' % patience,
+                        config['ct'])
+                break
 
-    metric_name = ('val_ADE' if select == 'ade' else 'val_loss') if has_val \
-        else ('train_ADE' if select == 'ade' else 'train_loss')
-    savelog(f"Best epoch: {best_epoch+1}, best {metric_name}: {best_metric:.4f}",
-            config['ct'])
-    return Best_Model, train_loss, trainADE, trainFDE
-
-
-if __name__ == "__main__":
-    print("Yohoooo, Ran a Wrong Script!")
+    if best_state is None:
+        raise RuntimeError('training did not produce a validation checkpoint')
+    model.load_state_dict(best_state)
+    return {
+        'train_loss': train_loss,
+        'train_ade': train_ade,
+        'train_fde': train_fde,
+        'val_loss': val_loss,
+        'val_ade': val_ade,
+        'val_fde': val_fde,
+        'best_epoch': best_epoch + 1,
+        'best_val_loss': best_val_loss,
+        'best_val_ade': val_ade[best_epoch],
+        'best_val_fde': val_fde[best_epoch],
+        'select_metric': select_metric,
+        'best_score': best_score,
+        'train_startup_loss': train_startup_loss,
+        'val_startup_loss': val_startup_loss,
+    }
