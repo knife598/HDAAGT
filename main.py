@@ -90,9 +90,9 @@ if __name__ == '__main__':
     # ---------------- 模型 ----------------
     model = HDAAGT(config).to(device)
     _m = model.motion
-    savelog("[model] 特征 %d 维 → 残差 %d 步，CV 基线（拟合 %d 步），残差上限 %.2f m"
-            % (feature_dim(config), _m.future_steps, _m.velocity_fit_steps,
-               _m.residual_scale_m), ct)
+    savelog("[model] 特征 %d 维 → 残差 %d 步，基线=%s（拟合 %d 步），残差上限 %.2f m"
+            % (feature_dim(config), _m.future_steps, _m.motion_baseline,
+               _m.velocity_fit_steps, _m.residual_scale_m), ct)
     savelog("[loss] " + describe_loss(config), ct)
 
     optimizer = optim.AdamW(model.parameters(), lr=config['learning_rate'])

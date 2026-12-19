@@ -27,6 +27,12 @@ residual_scale_m: 5.0
 frame_rate_hz: 10.0
 max_coord_m: 10000.0
 
+# ---------- 基线（CV / CA） ----------
+# constant_velocity 纯 CV | cv_ca_blend = (1−w_t)·CV + w_t·CA（w 由网络输出×时间衰减）
+motion_baseline: 'constant_velocity'
+accel_fit_steps: 10       # CA 加速度拟合窗（采样步）
+accel_decay_steps: 20     # CA 二阶项时间衰减 τ（采样步）
+
 # ---------- 损失 ----------
 fde_loss_weight: 0.5
 

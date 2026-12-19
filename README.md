@@ -38,6 +38,8 @@ tools/
 - 特征维度 = `feature_dim(config)`（SL=30 时 271）：
   基础 147（朝向2+速度1+局部位移60+三档速度6+逐帧差分58+位置相位12+运动学7+时间隙1）
   + 全局运动64 + 观测掩码30 + 交通 one-hot 30（Zone12+Tr1 9+Tr2 9）
+- `motion_baseline`: `constant_velocity`（纯 CV，默认）或 `cv_ca_blend`（CV+CA 混合；
+  CA 二阶项按 `exp(−t/accel_decay_steps)` 衰减，`accel_fit_steps` 为加速度拟合窗）
 
 ## 运行
 

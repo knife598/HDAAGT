@@ -17,7 +17,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from models.motion import (MotionResidualHead, feature_dim, fit_velocity,
-                           build_features)
+                           fit_acceleration, build_features)
 
 
 def main():
@@ -121,6 +121,35 @@ def main():
     lim = float(cfg.get('max_coord_m', 1e4))
     check('pred 被钳在 ±max_coord_m', float(out3['pred'].abs().max()) <= lim + 1e-3,
           'max|pred|=%.1f lim=%.0f' % (float(out3['pred'].abs().max()), lim))
+
+    # [7] CA（匀加速）基线：二次轨迹拟合出 a = 0.02 m/步²（10fps → 2 m/s²）
+    ca_cfg = dict(cfg)
+    ca_cfg['motion_baseline'] = 'cv_ca_blend'
+    ca_cfg['accel_fit_steps'] = 10
+    ca_cfg['accel_decay_steps'] = 20
+    cq = torch.zeros(B, SL, N, 2)
+    cq[..., 0] = 100.0 + 1.0 * t + 0.5 * 0.02 * t * t
+    cq[..., 1] = -20.0
+    a_fit = fit_acceleration(cq, valid, torch.full((B, N), SL - 1),
+                             samples_per_second=10.0)
+    check('fit_acceleration 还原 a=0.02 m/步²',
+          torch.allclose(a_fit[0, 0], torch.tensor([0.02, 0.0]), atol=1e-4),
+          str(a_fit[0, 0].tolist()))
+    model_ca = MotionResidualHead(ca_cfg)
+    model_ca.eval()
+    with torch.no_grad():
+        out_ca = model_ca(coords, valid, scene)
+    check('cv_ca_blend 输出形状 / accel / 权重',
+          tuple(out_ca['pred'].shape) == (B, T, N, 2)
+          and tuple(out_ca['accel'].shape) == (B, N, 2)
+          and out_ca['baseline_weight'] is not None
+          and float(out_ca['baseline_weight'].min()) > 0.0
+          and float(out_ca['baseline_weight'].max()) < 1.0,
+          'pred=%s accel=%s' % (tuple(out_ca['pred'].shape),
+                                tuple(out_ca['accel'].shape)))
+    check('cv_ca_blend 初始化残差=0 => pred == baseline',
+          torch.allclose(out_ca['pred'], out_ca['baseline'], atol=1e-5),
+          'max|diff|=%.3e' % float((out_ca['pred'] - out_ca['baseline']).abs().max()))
 
     print('=' * 72)
     print('PASS %d / FAIL %d' % (n_pass, n_fail))

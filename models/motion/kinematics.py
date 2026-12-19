@@ -1,8 +1,10 @@
-"""models/motion/kinematics.py —— 纯数学：速度拟合、匀速基线、车体系变换
+"""models/motion/kinematics.py —— 纯数学：速度/加速度拟合、CV 与 CA 基线、车体系变换
 
 只有张量运算：不含 nn.Module、不读 config。所有张量都是米制。
-（旧版里的 fit_acceleration / constant_acceleration_baseline / blend_baselines /
-  damped_arc_correction 都是可选实验分支，当前主线只用匀速基线 CV，已删。）
+基线选项：
+  constant_velocity_baseline     CV 匀速外推（当前主线默认）
+  constant_acceleration_baseline CA 匀加速外推（二阶项按 exp(−e/τ) 衰减）
+  blend_baselines                CV / CA 按权重混合（motion_baseline='cv_ca_blend'）
 """
 import torch
 
@@ -16,6 +18,11 @@ MIN_TIME_VAR = 1e-3
 STILL_SPEED_MPS = 0.35
 # 方向向量最小模长（m/s）：低于此值用默认朝向 (1,0)。
 MIN_HEADING_M = 0.08
+# 纵向加速度上限（m/s²）：普通车加减速很少超过 4（≈1.44 km/h/s）。
+# 二次拟合对噪声的放大远高于一次拟合，没有上限会把抖动变成巨大的外推偏移。
+MAX_ACCEL_MPS2 = 4.0
+# 加速度拟合至少需要几个有效点：2 点能精确过任何二次曲线，毫无意义，至少要 3。
+MIN_ACCEL_POINTS = 3
 
 
 def last_valid_step(valid):
@@ -91,6 +98,66 @@ def fit_velocity(coords, valid, anchor_step, span=None, samples_per_second=1.0):
     return vel
 
 
+def fit_acceleration(coords, valid, anchor_step, span=None,
+                     samples_per_second=1.0, max_accel_mps2=MAX_ACCEL_MPS2):
+    """最小二乘拟合"米/采样步²"纵向加速度。
+
+    对中心化时间做**二次**最小二乘：p(τ) ≈ A0 + v·c + β·c²，c = τ − τ̄。
+    用 Schur 补消去 A0 后解 v、β 的 2×2（β 与 A0 是耦合的，不能先把 A0 固定成 p̄）：
+        m11 = S2 − S1²/N   m12 = S3 − S1·S2/N   m22 = S4 − S2²/N
+        β   = (r2·m11 − r1·m12) / (m11·m22 − m12²),   a = 2β
+    其中 Si=Σw·c^i、Ri=Σw·c^i·p（k=0 时必须显式乘 w）。
+    物理上限 MAX_ACCEL_MPS2；不满足（点数<3 / 行列式退化 / 超上限）返回 0。
+    返回 [B, N, 2]，单位 米/步²。
+    """
+    if coords.dim() != 4 or coords.size(-1) != 2:
+        raise ValueError('coords 应为 [B, SL, N, 2]，实际 %s' % (tuple(coords.shape),))
+    B, SL, N, _ = coords.shape
+
+    t = torch.arange(SL, device=coords.device).view(1, SL, 1)
+    tau = (t - anchor_step.view(B, 1, N)).to(coords.dtype)          # [B,SL,N]
+
+    keep = valid
+    if span is not None:
+        keep = keep & (tau >= -float(span))
+
+    w = keep.to(coords.dtype)
+    n_eff = w.sum(dim=1)                                             # [B,N]
+    mean_tau = (tau * w).sum(dim=1) / n_eff.clamp_min(1.0)           # [B,N]
+    c = (tau - mean_tau.unsqueeze(1)) * w                             # [B,SL,N]
+
+    def mom(k):
+        """Σ w·c^k，返回 [B,N]。k=0 用 n_eff（=Σw），不能用 SL。"""
+        return n_eff if k == 0 else (c ** k).sum(dim=1)
+
+    def r(k):
+        """Σ w·c^k·p，返回 [B,N,2]。"""
+        ck = w if k == 0 else c ** k
+        return (ck.unsqueeze(-1) * coords).sum(dim=1)
+
+    S1, S2, S3, S4 = mom(1), mom(2), mom(3), mom(4)
+    R0, R1, R2 = r(0), r(1), r(2)
+    Nn = n_eff.clamp_min(1.0)
+
+    m11 = S2 - S1 * S1 / Nn
+    m12 = S3 - S1 * S2 / Nn
+    m22 = S4 - S2 * S2 / Nn
+    r1 = R1 - (S1 / Nn).unsqueeze(-1) * R0
+    r2 = R2 - (S2 / Nn).unsqueeze(-1) * R0
+
+    det = m11 * m22 - m12 * m12                                      # [B,N]
+    ok = (n_eff >= MIN_ACCEL_POINTS) & (det > MIN_TIME_VAR)
+    det_safe = torch.where(ok, det, torch.ones_like(det))
+    beta = (r2 * m11.unsqueeze(-1) - r1 * m12.unsqueeze(-1)) / det_safe.unsqueeze(-1)
+    acc = 2.0 * beta                                                 # [B,N,2]
+
+    fps = max(1e-6, float(samples_per_second))
+    max_step2 = float(max_accel_mps2) / (fps * fps)                  # 米/步²
+    too_big = torch.linalg.vector_norm(acc, dim=-1) > max_step2
+    ok = ok & (~too_big)
+    return torch.where(ok.unsqueeze(-1), acc, torch.zeros_like(acc))
+
+
 def take_at(coords, step):
     """按 [B,N] 的时间下标，从 coords [B,SL,N,2] 取出对应帧 → [B,N,2]。"""
     B, SL, N, C = coords.shape
@@ -130,6 +197,65 @@ def constant_velocity_baseline(coords, valid, future_steps, span=None,
     if max_coord_m is not None:
         baseline = baseline.clamp(-float(max_coord_m), float(max_coord_m))
     return baseline, anchor, velocity
+
+
+def constant_acceleration_baseline(coords, valid, future_steps, span=None,
+                                   anchor_step=None, max_coord_m=1e4,
+                                   samples_per_second=1.0,
+                                   accel_span=None, accel_decay_steps=10.0,
+                                   anchor=None, velocity=None):
+    """匀加速外推（CA）基线，并对二阶项做时间衰减。
+
+        p(t) = anchor + v·elapsed + ½·decay(elapsed)·a·elapsed²
+        decay(e) = exp(−e / accel_decay_steps)
+
+    ⚠ 衰减不是可选项：½·a·t² 随 t² 增长，a 偏 0.01 m/步² 在 t=30 处就是 4.5 米。
+      衰减让二阶项在中远期自动退回匀速（IMM 类"多模型加权"思想的简化版）。
+    返回 (baseline [B,T,N,2], anchor [B,N,2], velocity [B,N,2], accel [B,N,2])。
+    anchor / velocity 可外部传入复用（启用 CV+CA 混合时 CV 已算过）。
+    """
+    if anchor_step is None:
+        anchor_step = last_valid_step(valid)
+
+    B, SL, N, _ = coords.shape
+    if anchor is None:
+        anchor = take_at(coords, anchor_step)
+        has_hist = (anchor_step >= 0).unsqueeze(-1)
+        anchor = torch.where(has_hist, anchor, torch.zeros_like(anchor))
+
+    if velocity is None:
+        velocity = fit_velocity(coords, valid, anchor_step, span=span,
+                                samples_per_second=samples_per_second)
+    accel = fit_acceleration(coords, valid, anchor_step,
+                             span=accel_span if accel_span is not None else span,
+                             samples_per_second=samples_per_second)
+
+    gap = (SL - 1 - anchor_step).clamp_min(0).to(coords.dtype)
+    offsets = torch.arange(1, future_steps + 1, device=coords.device,
+                           dtype=coords.dtype).view(1, -1, 1)
+    elapsed = offsets + gap.unsqueeze(1)
+
+    if accel_decay_steps is not None and float(accel_decay_steps) > 0:
+        decay = torch.exp(-elapsed / float(accel_decay_steps))
+    else:
+        decay = torch.ones_like(elapsed)
+
+    second = 0.5 * decay.unsqueeze(-1) * elapsed.square().unsqueeze(-1) * accel.unsqueeze(1)
+    baseline = anchor.unsqueeze(1) + elapsed.unsqueeze(-1) * velocity.unsqueeze(1) + second
+    if max_coord_m is not None:
+        baseline = baseline.clamp(-float(max_coord_m), float(max_coord_m))
+    return baseline, anchor, velocity, accel
+
+
+def blend_baselines(cv, ca, weight):
+    """按权重混合两条基线：out = (1−w)·cv + w·ca。
+
+    cv, ca : [B,T,N,2]；weight : [B,T,N] 或 [B,N]（[0,1]）。
+    """
+    if weight.dim() == 2:
+        weight = weight.unsqueeze(1)
+    w = weight.unsqueeze(-1)
+    return (1.0 - w) * cv + w * ca
 
 
 def heading_basis(short_vel, long_vel, samples_per_second=1.0):
