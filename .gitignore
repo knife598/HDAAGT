@@ -14,5 +14,4 @@ __pycache__/
 # 数据集不进仓库
 *.csv
 
-# 本地诊断/评估脚本，不进仓库
-tools/
+# 自检脚本 tools/check_motion.py 进仓库（旧诊断脚本已删除）

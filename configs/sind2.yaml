@@ -1,0 +1,65 @@
+# ============================================================
+# HDAAGT-conbine | SinD_v2_full_merged（当前主线）
+#
+# 模型：特征（271 维/车）→ MLP(192×3) → 车体系残差 + 匀速(CV, span5)基线
+#       特征 = 基础运动 147 + 全局运动 64 + 观测掩码 30 + 交通 one-hot 30
+# 数据：sw=4 / sn=10 → block 长 sl+future+(sn-1)*sw = 96 帧 → 8487 block × 10 窗
+#       时间块划分 70/15/15；后面 split 屏蔽前面 split 见过的车
+# 缓存：Pickled/（generate_data: true 时才重建；之后 false 复用）
+# ============================================================
+model_name: "HDAAGT"
+description: "SinD_v2 | 特征271 → MLP(192) → CV(span5) + 残差(5m) | Nnodes96"
+verbal: true
+
+detection_path: '/home/ky1/sjkx/data/SinD_v2_full_merged.csv'
+generate_data: false
+split_mode: chronological_disjoint
+Load_Model: false
+Load_Model_Path: 'Pickled/best_trained_model.pth'
+Train: true
+Test: true
+
+# ---------- 模型 ----------
+hidden_size: 192
+Nnodes: 96
+velocity_fit_steps: 5
+residual_scale_m: 5.0
+frame_rate_hz: 10.0
+max_coord_m: 10000.0
+
+# ---------- 损失 ----------
+fde_loss_weight: 0.5
+
+# ---------- 数据列 ----------
+Headers: ['Frame', 'ID', 'BBx', 'BBy', 'W', 'L', 'Cls', 'Tr1', 'Tr2', 'Tr3', 'Tr4', 'Zone', 'Xreal', 'Yreal']
+Columns_to_keep: [12, 13, 11, 7, 8, 9, 10]   # [Xreal, Yreal, Zone, Tr1, Tr2, Tr3, Tr4]
+NFeatures: 7
+
+# 特征里离散量的 one-hot 维度（通道 2/3/4 分别是 Zone/Tr1/Tr2）
+zone_vocab_size: 12
+tr1_vocab_size: 9
+tr2_vocab_size: 9
+
+coord_origin_m: [-10.160, -3.225]
+coord_scale_m: [85.720, 79.585]
+px_per_m: 1.0
+xy_indx: [0, 1]
+
+sl: 30
+future: 30
+sw: 4
+sn: 10
+dwn_smple: 1
+
+train_ratio: 0.70
+val_ratio: 0.15
+
+learning_rate: !!float 9e-4
+schd_stepzise: 16
+gamma: 0.2
+epochs: 64
+patience_limit: 8
+clip: 0.25
+batch_size: 64
+device: 'cuda:2'
+seed: 42

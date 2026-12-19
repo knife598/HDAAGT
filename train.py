@@ -1,25 +1,19 @@
-"""train.py —— 训练循环（重构版）
+"""train.py —— 训练循环
 
-与改造前的关键区别
-------------------
-1) 数据里带两套掩码：input_valid（历史占用）与 target_valid（未来占用）。
-2) prep_model_input 不再补 SOS/EOS，输入输出逐帧对齐。
-3) 损失 = ADE + w_fde * FDE（utilz/losses.py），只统计 target_valid。
-4) 跨 batch 按 coord_count（有效坐标数）加权，而不是按 batch 数平均。
-5) 早停看**验证集 loss**，不是训练集（旧版验证集为空、用训练 loss 早停，是错的）。
+数据：batch = (Scene, Target, Input_Valid, Target_Valid)，输入输出逐帧对齐（无 SOS/EOS）。
+损失：ADE + w_fde * FDE（utilz/metrics.py），只统计可预测槽位的 target_valid。
+早停：看验证集 loss（不是训练集）。
 """
 import copy
 
 import torch
 
 from utilz.utils import savelog
-from utilz.losses import compute_loss
-from utilz.decode import hist_slot_mask
-from utilz.prep import prep_model_input
+from utilz.metrics import compute_loss, hist_slot_mask
 from test import test_model
 
 
-def train_model(model, optimizer, criterion, scheduler, train_loader, val_loader, config):
+def train_model(model, optimizer, scheduler, train_loader, val_loader, config):
     print("Training the model ...")
     patience_limit = int(config['patience_limit'])
     dev = config['device']
@@ -36,26 +30,21 @@ def train_model(model, optimizer, criterion, scheduler, train_loader, val_loader
         loss_sum, coord_count = 0.0, 0
         ade_sum, ade_cnt, fde_sum, fde_cnt = 0.0, 0, 0.0, 0
 
-        for Scene, Target, Adj, input_valid, target_valid in train_loader:
+        for batch in train_loader:
+            Scene, Target, input_valid, target_valid = batch
             Scene = Scene.to(dev)
             Target = Target.to(dev)
-            Adj = Adj.to(dev)
             input_valid = input_valid.to(dev)
             target_valid = target_valid.to(dev)
 
-            # 运动分支要的是**原始历史坐标**，必须在 prep 之前取出（prep 会改 Scene 的引用）
+            # 运动分支要的是原始历史坐标
             hist_xy = Scene[:, :, :, list(config['xy_indx'])].float()
-            hist_valid = input_valid
-
-            # 无 SOS/EOS，输入输出同长度
-            Scene, Scene_mask, Adj, target_xy, target_valid = prep_model_input(
-                Scene, Adj, Target, input_valid, target_valid, config)
+            target_xy = Target[:, :, :, list(config['xy_indx'])].float()
 
             optimizer.zero_grad(set_to_none=True)
-            outputs = model(Scene, Scene_mask, Adj,
-                            baseline_inputs=(hist_xy, hist_valid))
+            outputs = model(Scene.float(), baseline_inputs=(hist_xy, input_valid))
             loss, _ade, _fde = compute_loss(outputs['pred'], target_xy, target_valid, config,
-                                            input_valid=hist_valid,
+                                            input_valid=input_valid,
                                             n_nodes=config['Nnodes'])
 
             if not torch.isfinite(loss):
@@ -89,13 +78,8 @@ def train_model(model, optimizer, criterion, scheduler, train_loader, val_loader
             loss_sum += float(loss.detach()) * this_count
             coord_count += this_count
             with torch.no_grad():
-                # 与 compute_loss / test.py 完全同口径：排除"不可预测槽位"
-                # （历史有效帧 < SL/2，或历史长度排在前 Nnodes 之外）。
-                # 之前这里只乘 target_valid，把"历史全空、未来有车"的幽灵槽位
-                # 也算进去了 —— 这类槽位预测恒为原点、误差可达 55 m，
-                # 导致日志里 train ADE 3.28 而 val ADE 0.58 的假象（差 5.7 倍）。
-                # 注意：这只影响日志统计，loss/梯度走的是 compute_loss，一直是干净的。
-                hm = hist_slot_mask(hist_valid, config['Nnodes']).unsqueeze(1)  # [B,1,N]
+                # 与 compute_loss / test.py 同口径：排除"不可预测槽位"
+                hm = hist_slot_mask(input_valid, config['Nnodes']).unsqueeze(1)  # [B,1,N]
                 vf = (target_valid.to(torch.bool) & hm).to(torch.float32)       # [B,T,N]
                 err = torch.linalg.vector_norm(outputs['pred'] - target_xy, dim=-1)
                 ade_sum += float((err * vf).sum())
